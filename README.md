@@ -80,8 +80,11 @@ Your login is stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/US
 
 ## Reporting bugs
 
-The log is `/dev_hdd0/game/CLTV00001/USRDIR/log.txt` (the previous one is `log-before.txt`). Attach it to [an issue](../../issues/new/choose). It never holds your
-password, but remove your server's name first.
+1. Find the logs on your PS3 in `/dev_hdd0/game/CLTV00001/USRDIR/`:
+   - `log.txt`: the last time you opened CellTV
+   - `log-before.txt`: the time before that
+2. Remove your server's name from the file. Your password is never in it.
+3. [Open an issue](../../issues/new/choose) and attach it.
 
 ---
 
