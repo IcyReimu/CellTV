@@ -37,9 +37,10 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 
 ## Limits
 
-- Video: H.264 up to 1080p and MPEG-2. **No HEVC (H.265), 4K or 10-bit**, which the PS3 cannot decode.
+- Video: H.264 up to 1080p and MPEG-2. **No HEVC (H.265), 4K or 10-bit**, which the PS3 cannot decode. DRM-protected
+  channels do not play.
 - Sound: AAC, MP2, MP3, AC-3 and E-AC-3, played in stereo.
-- No TV guide, recording, catch-up, subtitles, audio track choice or DRM *yet*.
+- No TV guide, recording, catch-up, subtitles or audio track choice *yet*.
 
 ## Add your channels
 
