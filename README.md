@@ -28,19 +28,18 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 
 ![One screen in three looks: dark with blue, light with green, dark with orange](docs/images/themes.png)
 
+## Install
+
+1. Download `CellTV.pkg` from the [latest release](../../releases/latest).
+2. Copy it to a FAT32 USB drive, enable HEN if you use it, then open
+   **Package Manager > Install Package Files**.
+3. Start CellTV from the Game column.
+
 ## Limits
 
 - Video: H.264 up to 1080p and MPEG-2. **No HEVC (H.265), 4K or 10-bit**, which the PS3 cannot decode.
 - Sound: AAC, MP2, MP3, AC-3 and E-AC-3, played in stereo.
-- No TV guide, recording, catch-up, subtitles, audio track choice or DRM.
-
-## Install
-
-1. Download `CellTV.pkg` from the [latest release](../../releases/latest).
-2. PS3: copy it to a FAT32 USB drive, enable HEN if you use it, then open
-   **Package Manager > Install Package Files**.
-   RPCS3: **File > Install Packages/Raps/Edats**.
-3. Start CellTV from the Game column.
+- No TV guide, recording, catch-up, subtitles, audio track choice or DRM *yet*.
 
 ## Add your channels
 
@@ -80,8 +79,7 @@ Your login is stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/US
 
 ## Problems
 
-The log is `/dev_hdd0/game/CLTV00001/USRDIR/log.txt` (the previous one is `log-before.txt`); in RPCS3, look
-under its own `dev_hdd0` folder. Attach it to [an issue](../../issues/new/choose). It never holds your
+The log is `/dev_hdd0/game/CLTV00001/USRDIR/log.txt` (the previous one is `log-before.txt`). Attach it to [an issue](../../issues/new/choose). It never holds your
 password, but remove your server's name first.
 
 ---
