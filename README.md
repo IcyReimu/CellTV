@@ -78,7 +78,7 @@ Your login is stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/US
 | R2 | | Picture size and sound delay |
 | Select | | Technical details |
 
-## Problems
+## Reporting bugs
 
 The log is `/dev_hdd0/game/CLTV00001/USRDIR/log.txt` (the previous one is `log-before.txt`). Attach it to [an issue](../../issues/new/choose). It never holds your
 password, but remove your server's name first.
