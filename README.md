@@ -1,43 +1,45 @@
-# CellTV
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.png">
+    <img src="docs/images/logo-light.png" alt="CellTV" width="300">
+  </picture>
+</p>
 
-An IPTV player for the PlayStation 3 with custom firmware or HEN, based on
-[OpenTV](https://github.com/opentvproject/opentv). Written in C, using the console's own video decoder.
+<p align="center">
+  An IPTV player for the PlayStation 3 with custom firmware or HEN, based on
+  <a href="https://github.com/opentvproject/opentv">OpenTV</a>.
+</p>
 
-![The channel list, with channel icons switched on](docs/images/browse.png)
+<p align="center">
+  <a href="../../releases/latest"><b>Download the latest release</b></a>
+</p>
 
-| | |
-|---|---|
-| ![Watching a channel](docs/images/playing.png) | ![Settings, with an explanation of each entry](docs/images/settings.png) |
-| ![The channel list in light mode](docs/images/light.png) | ![Choosing the theme and the accent colour](docs/images/appearance.png) |
+![The channel list](docs/images/browse.png)
 
 CellTV contains no channels. You add your own provider or playlist; use only sources you are entitled to.
 
-## What it does
+## Features
 
 - Xtream Codes logins (live TV, films, series, now/next) and M3U playlists
-- Favourites, resuming films, categories, lists of 30,000 channels and more
-- Aspect ratios for every mix of 4:3 and 16:9 channels and televisions, one press of L2 apart, and any width
-  and height you like
-- If the television cuts off the edges, **Screen size** in Settings makes everything smaller
-- Sound earlier or later by up to 3 seconds, remembered for each channel
-- Dark mode, light mode, or each at its time of day, and eight accent colours
-- Date and time in the menus and in the bar while you watch
-- Channel icons, if you switch them on in Settings. Only the ones on the screen and the next few pages are
-  loaded, never while you watch, and they are kept on the hard drive (32 MB at most)
-- H.264 up to 1080p and MPEG-2 video; AAC, MP2, MP3, AC-3 and E-AC-3 sound, played in stereo
-- http and https, HLS, DASH, and logging in from a playlist link when the provider blocks the playlist
-- Updates from within the program
+- Favourites, categories, resuming films, and very large channel lists
+- Aspect ratio, screen size and sound delay controls
+- Dark and light modes with eight accent colours
+- Optional channel icons, and updates from within the app
 
-It cannot play HEVC (H.265), 4K or 10-bit video: the console's decoder does not support them and its
-processor is far too slow to do it without one. There is no full TV guide, recording, catch-up, subtitles
-or choice of audio track, and DRM-protected channels do not play. Some broadcasters only let viewers in
-their own country watch.
+![One screen in three looks: dark with blue, light with green, dark with orange](docs/images/themes.png)
+
+## Limits
+
+- Video: H.264 up to 1080p and MPEG-2. **No HEVC (H.265), 4K or 10-bit**, which the PS3 cannot decode.
+- Sound: AAC, MP2, MP3, AC-3 and E-AC-3, played in stereo.
+- No TV guide, recording, catch-up, subtitles, audio track choice or DRM.
 
 ## Install
 
 1. Download `CellTV.pkg` from the [latest release](../../releases/latest).
-2. On a PS3: copy it to a FAT32 USB drive, enable HEN if you use it, then open
-   **Package Manager > Install Package Files**. In RPCS3: **File > Install Packages/Raps/Edats**.
+2. PS3: copy it to a FAT32 USB drive, enable HEN if you use it, then open
+   **Package Manager > Install Package Files**.
+   RPCS3: **File > Install Packages/Raps/Edats**.
 3. Start CellTV from the Game column.
 
 ## Add your channels
@@ -65,36 +67,27 @@ Your login is stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/US
 
 | Button | Lists | Watching |
 |---|---|---|
-| Cross | Open, play | Pause a film; show or hide the bar on live TV; try again after an error |
+| Cross | Open, play | Pause a film; show or hide the bar on live TV; retry after an error |
 | Circle | Back | Stop |
-| Square | Add or remove favourite | Same |
-| Triangle | | Hide or show the bar at once; it also goes away after 5 seconds |
+| Square | Favourite | Favourite |
+| Triangle | | Hide or show the bar |
 | Up / Down | Move | Change channel |
 | Left / Right | Switch column | Back 10 s, forward 30 s in a film |
 | L1 / R1 | Page | Change channel; 5 minutes in a film |
 | L2 | | Next aspect ratio |
-| R2 | | Size of the picture, delay of the sound |
+| R2 | | Picture size and sound delay |
 | Select | | Technical details |
 
-## Updates
+## Problems
 
-When it starts, CellTV asks GitHub whether there is a newer version. It only tells you; nothing is
-installed until you choose **Install version …** in Settings. The download is checked before it replaces
-anything, and the previous program stays next to it as `EBOOT.OLD`. The check sends nothing about you or
-your channels, and **Look for updates at start** turns it off.
+The log is `/dev_hdd0/game/CLTV00001/USRDIR/log.txt` (the previous one is `log-before.txt`); in RPCS3, look
+under its own `dev_hdd0` folder. Attach it to [an issue](../../issues/new/choose). It never holds your
+password, but remove your server's name first.
 
-## If something goes wrong
-
-CellTV writes `/dev_hdd0/game/CLTV00001/USRDIR/log.txt`, a new one each time it starts; the one from the time
-before is `log-before.txt`, next to it. In RPCS3 they are in the folder of RPCS3, under
-`dev_hdd0/game/CLTV00001/USRDIR`. Copy the one that shows the problem and [open an issue](../../issues/new/choose). It can contain your server's name, but
-not your password. Remove the server's name before posting it.
-
-## More
+---
 
 [Changes](CHANGELOG.md) · [Building](docs/BUILDING.md) · [Testing](docs/TESTING.md) ·
 [Contributing](CONTRIBUTING.md) · [Notices](NOTICE.md)
-Based on [OpenTV](https://github.com/opentvproject/opentv).
 
 GNU General Public License, version 3 or later. No warranty. Not affiliated with OpenTV or Sony.
-Screenshots show invented channels and test pictures.
+Screenshots show invented channels.
