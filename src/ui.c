@@ -21,6 +21,7 @@ static const char *extra[] = { "/dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "/de
 #define NF 4
 static struct { stbtt_fontinfo i; int ok, tried; } fonts[NF];
 static uint32_t *T;
+uint32_t ui_pal[NPAL];
 
 typedef struct { int cp, size, w, h, ox, oy; float adv; unsigned char *px; } Glyph;      /* icons: see icon() */
 #define GC 4096
@@ -203,11 +204,13 @@ void ui_round(int x, int y, int w, int h, int r, uint32_t c)
  * They are written into texts as the private characters I_CROSS and so on, so that they take part in
  * measuring, wrapping and shortening like any letter. Drawn from formulas, once per size. */
 #define ICON0 0xE000
-enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_UD, G_LR, NICON };
-typedef struct { int size, w, h; unsigned char *body, *mark; } Icon;      /* two layers, each with its colour */
+enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_UD, G_LR, G_SHAPE, G_WIDTH, G_HEIGHT, G_SOUND, NICON };
+typedef struct { int size, w, h; unsigned char *body, *mark; } Icon;      /* two layers, each with its colour; symbols have no body */
 static Icon icons[NICON][4];
-static const uint32_t markcol[NICON] = { 0x8EAAF7, 0xF0707C, 0xE58FD0, 0x4FD0A8, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT };
+/* like the real buttons, these are dark in every theme */
 #define BODYCOL 0x2C3243
+#define KEYCOL  0xE8EAF0
+static const uint32_t markcol[NICON] = { 0x8EAAF7, 0xF0707C, 0xE58FD0, 0x4FD0A8, KEYCOL, KEYCOL, KEYCOL, KEYCOL, KEYCOL, KEYCOL, KEYCOL };
 
 static float seg(float x, float y, float ax, float ay, float bx, float by)
 {
@@ -224,22 +227,55 @@ static unsigned char cover(float dist) { float a = .5f - dist; return a <= 0 ? 0
 static float tri(float x, float y, float s, float dir)      /* small filled arrow, pointing up (dir -1) or down */
 { float yy = y * dir, a = (fabsf(x) * .866f + yy * .5f) - s * .5f, b = -yy - s * .5f; return a > b ? a : b; }
 
+/* an arrow from (x0, y0) to (x1, y1) with a head of size h */
+static float arrow(float x, float y, float x0, float y0, float x1, float y1, float h)
+{
+    float dx = x1 - x0, dy = y1 - y0, l = h / sqrtf(dx * dx + dy * dy), a, b, c;
+    dx *= l; dy *= l;
+    a = seg(x, y, x0, y0, x1, y1);
+    b = seg(x, y, x1, y1, x1 - dx - dy, y1 - dy + dx); c = seg(x, y, x1, y1, x1 - dx + dy, y1 - dy - dx);
+    a = a < b ? a : b; return a < c ? a : c;
+}
+/* distance to the lines of a symbol of size s, less than 0 inside: a television with what it is about in it */
+static float symbol(int k, float x, float y, float s)
+{
+    float lw = s * .034f, a, b, r, tv = fabsf(rbox(x, y, s * .7f - lw, s * .46f - lw, s * .1f)) - lw;
+    if (k == G_SOUND) {
+        float w = fabsf(y);
+        x += s * .06f;
+        r = rbox(x + s * .2f, y, s * .08f, s * .09f, s * .02f);                                  /* the loudspeaker */
+        a = (w - s * .09f - (x + s * .16f)) * .707f; b = fabsf(x + s * .085f) - s * .075f; a = a > b ? a : b;
+        a = r < a ? r : a;
+        r = sqrtf(x * x + y * y); b = fabsf(r - s * .14f); r = fabsf(r - s * .27f); b = (b < r ? b : r) - lw;      /* waves */
+        r = (w - x) * .707f; b = b > r ? b : r;                                                  /* only to the right */
+        a = a < b ? a : b;
+    } else {
+        if (k == G_SHAPE) { a = arrow(x, y, -.13f * s, -.085f * s, -.5f * s, -.28f * s, .1f * s); b = arrow(x, y, .13f * s, .085f * s, .5f * s, .28f * s, .1f * s); }
+        else if (k == G_WIDTH) { a = arrow(x, y, -.14f * s, 0, -.52f * s, 0, .12f * s); b = arrow(x, y, .14f * s, 0, .52f * s, 0, .12f * s); }
+        else { a = arrow(x, y, 0, -.07f * s, 0, -.31f * s, .11f * s); b = arrow(x, y, 0, .07f * s, 0, .31f * s, .11f * s); }
+        a = (a < b ? a : b) - lw;
+    }
+    return a < tv ? a : tv;
+}
+
 static Icon *icon(int k, int text)
 {
     static const char *const label[NICON] = { 0, 0, 0, 0, "L1", "R1", "L2", "R2", "SELECT" };
-    int i, x, y, size = text * 4 / 3;
+    int i, x, y, size = k >= G_SHAPE ? text * 14 / 9 : text * 4 / 3;
     Icon *c = NULL;
     for (i = 0; i < 4; i++) if (icons[k][i].size == size) return &icons[k][i];
     for (i = 0; i < 3 && icons[k][i].size; i++) ;
     c = &icons[k][i];
     free(c->body); free(c->mark);
     c->size = size; c->h = size | 1; c->w = size | 1;
+    if (k >= G_SHAPE) c->w = size * 3 / 2 | 1;
     if (label[k]) c->w = ui_text_w(size * (k >= G_SEL ? 48 : 60) / 100, label[k]) + size / 2;
     c->body = calloc(1, c->w * c->h); c->mark = calloc(1, c->w * c->h);
     if (!c->body || !c->mark) { c->w = c->h = 0; return c; }
     for (y = 0; y < c->h; y++) for (x = 0; x < c->w; x++) {
         float px = x + .5f - c->w * .5f, py = y + .5f - c->h * .5f, r = size * .5f, q = size * .235f, lw = size * .05f, b, m = 9;
-        if (k <= G_TRI) b = sqrtf(px * px + py * py) - r;
+        if (k >= G_SHAPE) { b = 9; m = symbol(k, px, py, size); }
+        else if (k <= G_TRI) b = sqrtf(px * px + py * py) - r;
         else if (label[k]) b = rbox(px, py, c->w * .5f, r * (k >= G_SEL ? .72f : .8f), size * .22f);
         else { float v = rbox(px, py, size * .19f, r, size * .1f), h = rbox(px, py, r, size * .19f, size * .1f); b = v < h ? v : h; }
         if (k == G_CROSS) { float d1 = seg(px, py, -q, -q, q, q), d2 = seg(px, py, -q, q, q, -q); m = (d1 < d2 ? d1 : d2) - lw; }
@@ -267,14 +303,15 @@ static Icon *icon(int k, int text)
 static int is_icon(int cp) { return cp >= ICON0 && cp < ICON0 + NICON; }
 static float icon_adv(int cp, int size) { return icon(cp - ICON0, size)->w + size * .32f; }
 
-static void icon_draw(int cp, int x, int y, int size)       /* y = top of the text line */
+static void icon_draw(int cp, int x, int y, int size, uint32_t text)       /* y = top of the text line */
 {
-    Icon *c = icon(cp - ICON0, size); int i, j, k = cp - ICON0;
+    Icon *c = icon(cp - ICON0, size); int i, j, k = cp - ICON0; uint32_t mc = k >= G_SHAPE ? text : markcol[k], bc = BODYCOL;
+    if ((k == G_LR || k == G_UD) && (C_BG & 255) > 128) { mc = BODYCOL; bc = 0xAAB3C8; }       /* its lit arms would be white on white */
     x += OX; y += OY + (int)(size * .47f + .5f) - c->h / 2;
     for (j = 0; j < c->h; j++) for (i = 0; i < c->w; i++) {
         unsigned b = c->body[j * c->w + i], m = c->mark[j * c->w + i];
-        if (b) dot(x + i, y + j, BODYCOL, b + (b >> 7));
-        if (m) dot(x + i, y + j, markcol[k], m + (m >> 7));
+        if (b) dot(x + i, y + j, bc, b + (b >> 7));
+        if (m) dot(x + i, y + j, mc, m + (m >> 7));
     }
 }
 
@@ -299,7 +336,7 @@ int ui_text(int x, int y, int size, uint32_t c, const char *s, int maxw)
             cp = utf8(&s);
             if (cut == 1 && px + advance(cp, size) + dots > end) { cp = 0x2026; cut = 2; }
         }
-        if (is_icon(cp)) { icon_draw(cp, (int)(px + .5f), y, size); px += icon_adv(cp, size); continue; }
+        if (is_icon(cp)) { icon_draw(cp, (int)(px + .5f), y, size, c); px += icon_adv(cp, size); continue; }
         g = glyph(cp, size);
         gx = (int)(px + .5f) + OX + g->ox; gy = base + g->oy;
         i0 = gx < CX0 ? CX0 - gx : 0; i1 = gx + g->w > CX1 ? CX1 - gx : g->w;
@@ -312,6 +349,37 @@ int ui_text(int x, int y, int size, uint32_t c, const char *s, int maxw)
         if (cut == 2) break;
     }
     return (int)(px - x + .99f);
+}
+
+/* The logo: seven cells, the one in the middle with a play sign. Drawn from formulas, once per size and colour. */
+void ui_logo(int px, int py, int size)
+{
+    static const struct { signed char x, y, c; } cell[7] = { { 0, 0, P_ACCENT }, { -1, -1, P_ACCDIM }, { 1, -1, P_LINE }, { -2, 0, P_LINE }, { 2, 0, P_ACCDIM }, { -1, 1, P_ACCDIM }, { 1, 1, P_LINE } };
+    static struct { int size, w; uint32_t accent, line, *pix; } made[2]; static int next;
+    int i, k, x, y;
+    for (i = 0; i < 2 && (made[i].size != size || made[i].accent != C_ACCENT || made[i].line != C_LINE); i++) ;
+    if (i == 2) {
+        float dx = size * .18f, dy = size * .32f, r = size * .17f;       /* between cells; r: from the middle of a cell to its side */
+        i = next; next ^= 1;
+        free(made[i].pix); made[i].size = size; made[i].w = (int)(size * 1.08f); made[i].accent = C_ACCENT; made[i].line = C_LINE;
+        made[i].pix = malloc(made[i].w * size * 4);
+        if (!made[i].pix) { made[i].size = 0; return; }
+        for (y = 0; y < size; y++) for (x = 0; x < made[i].w; x++) {
+            uint32_t v = 0;
+            for (k = 0; k < 7; k++) {
+                float u = fabsf(x + .5f - made[i].w * .5f - cell[k].x * dx), w = fabsf(y + .5f - size * .5f - cell[k].y * dy), s = u * .5f + w * .866f;
+                unsigned c = cover((u > s ? u : s) - r);
+                if (c > v >> 24) v = (uint32_t)c << 24 | ui_pal[(int)cell[k].c];
+            }
+            {
+                float u = x + .5f - made[i].w * .5f, w = fabsf(y + .5f - size * .5f), s = u * .5f + w * .866f - size * .045f, t = -u - size * .05f;
+                unsigned c = cover(s > t ? s : t);
+                if (c) v = mix(v, C_BG, c + (c >> 7));
+            }
+            made[i].pix[y * made[i].w + x] = v;
+        }
+    }
+    ui_image(px, py, made[i].w, size, made[i].pix, 1);
 }
 
 /* Eight dots going round; phase in turns. */

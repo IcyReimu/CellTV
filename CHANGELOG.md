@@ -1,5 +1,27 @@
 # Changes
 
+## 0.4.0
+
+Aspect ratios on L2, zoom, a screen size for TVs that cut off the edges, a sound delay, light mode, accent colours and a clock.
+
+- L2 switches the aspect ratio while watching: Original, Fill, Stretch, 14:9, Zoom, Wide, 16:9 and 4:3. Its name
+  appears at the top for a few seconds. Those that would look the same on this channel and television are skipped.
+- R2 opens a panel for the picture and the sound: any width and height from 50 to 200%, and sound up to 3 seconds
+  earlier or later. CellTV remembers the delay for each channel.
+- **Screen size** in Settings makes all of CellTV smaller, for televisions that cut off the edges. On 4:3 and
+  standard-definition screens it starts at 90%.
+- **TV shape** in Settings, in case the PS3 does not know the shape of your television.
+- **Appearance** in Settings: dark mode, light mode, or both by the time of day, and eight accent colours. The logo
+  in CellTV takes on the colour.
+- The date and the time are at the top right of the menus and in the bar while you watch. CellTV uses the time
+  zone and the way of writing them that are set on the PS3.
+- Settings explains what each entry does.
+- The bar at the bottom shows only the buttons that do something where you are: the main one and Back on the
+  left, the others on the right. They fade when they change. L2 and R2 no longer switch sections; Left or Circle
+  takes you back to them.
+- The logo next to the title.
+- Preparing the sound for the speakers takes less than half the computing time. Some tidying of the code.
+
 ## 0.3.2
 
 Plays DASH channels (.mpd), and more channels with inserted advertisements. Reloading keeps the icons.

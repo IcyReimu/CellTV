@@ -76,11 +76,11 @@ static const char *skip(const char *p, const char *e)
 /* Finds all the wanted keys directly inside an object in a single pass. */
 void json_pick(const char *o, size_t len, const JsonKey *key, JsonVal *val, int nk)
 {
-    const char *p, *e = o + len;
+    const char *p, *e;
     int i;
     memset(val, 0, nk * sizeof *val);
     if (!o) return;
-    p = ws(o, e);
+    e = o + len; p = ws(o, e);
     if (p >= e || *p != '{') return;
     p++;
     while ((p = ws(p, e)) < e && *p == '"') {

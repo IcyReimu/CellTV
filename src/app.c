@@ -25,12 +25,55 @@ static int *view, nview, cview, view_tab = -1, view_group = -1, view_gen, gen;
 static char notice[320]; static int64_t notice_until;
 static char expiry[32];
 static int opt_anim = 1, opt_update = 1, opt_icons;     /* settings */
+/* size of the whole program in percent of the screen; 0: whatever this screen needs */
+int app_size_usual = 100;
+static int size_w, size_h, fitting;           /* fitting: the user is adjusting it */
+void app_screen_size(int *w, int *h) { *w = size_w ? size_w : app_size_usual; *h = size_h ? size_h : app_size_usual; }
+float app_shape_usual = 16.f / 9;
+enum { TV_AUTO, TV_16_9, TV_4_3, NTV };
+static const char *const tvname[NTV] = { "auto", "16:9", "4:3" };
+static int tv;
+float app_shape(void) { return tv == TV_16_9 ? 16.f / 9 : tv == TV_4_3 ? 4.f / 3 : app_shape_usual; }
+/* the picture: its shape on the screen, then its size in percent */
+enum { PIC_ORIGINAL, PIC_FILL, PIC_STRETCH, PIC_14_9, PIC_ZOOM, PIC_WIDE, PIC_16_9, PIC_4_3, NPIC };
+static const char *const picname[NPIC] = { "Original", "Fill", "Stretch", "14:9", "Zoom", "Wide", "16:9", "4:3" };
+static const char *const picwhat[NPIC] = {
+    "The whole picture in its own shape, with black bars if needed.",
+    "Zoomed in until no black bars are left. Cuts off some edges.",
+    "Pulled to fill the screen. People can look too wide or tall.",
+    "Zoomed in a little: smaller black bars, less cut off.",
+    "Zoomed in a lot, to remove black bars inside the channel.",
+    "Only wider, for old shows with black bars at the sides.",
+    "Always widescreen, for channels that look too narrow.",
+    "Always 4:3, for channels that look too wide." };
+static int pic, pic_w = 100, pic_h = 100;
+/* theme and accent; times in minutes after midnight */
+enum { TH_DARK, TH_LIGHT, TH_TIMED, NTHEME };
+static const char *const themename[NTHEME] = { "Dark", "Light", "Scheduled" };
+static int theme, light_from = 7 * 60, dark_from = 19 * 60, accent;
+static const struct { const char *name; uint32_t main, dim, text; } accents[] = {      /* text: on a light background */
+    { "Blue", 0x7C93FF, 0x4B5DB8, 0x4B5DB8 }, { "Purple", 0xB48CFF, 0x7450BD, 0x7450BD }, { "Pink", 0xF58AC6, 0xAF4A85, 0xA83F7C }, { "Red", 0xFF7F7F, 0xB84545, 0xB03A3A },
+    { "Orange", 0xFF9F5E, 0xB4602A, 0xA5521E }, { "Yellow", 0xF2C750, 0xA17A1E, 0x866308 }, { "Green", 0x72D18C, 0x38854F, 0x2C7743 }, { "Teal", 0x52D1C2, 0x2A877C, 0x1D776C } };
+#define NACCENT (int)(sizeof accents / sizeof *accents)
+static const uint32_t themes[2][NPAL] = {       /* background, bar, card, line, text, dim text; the accent comes in between; error */
+    { 0x07080C, 0x0D0F16, 0x171A24, 0x2A2F3D, 0xE8EAF0, 0xA8AEC0, 0, 0, 0, 0xFF6B6B },
+    { 0xF3F5FA, 0xFFFFFF, 0xE1E6F2, 0xC5CCDC, 0x171A24, 0x566078, 0, 0, 0, 0xC02F3A } };
+static int look_light;                         /* the light theme is on now */
+static uint32_t pal_from[NPAL], pal_to[NPAL]; static int64_t pal_t0;      /* the colours glide over */
+static int64_t clock_s; static int clock_12, clock_mdy;      /* the console's local time */
+/* the panel for picture and sound that takes the place of the bar while watching */
+enum { T_SHAPE, T_WIDTH, T_HEIGHT, T_DELAY, NTUNE };
+static int tuning, tune_sel, tune_ms, tune_dirty;
+static int64_t tune_t0;
+static int64_t toast_until; static float toast_v;      /* the label at the top; how far it has come in, 0..1 */
 
 /* favourites: stable keys, in the order they were added */
 static char **fav; static int nfav; static int fav_gen;
-/* resume points for movies and episodes */
-typedef struct { char *key; int64_t pos; } Resume;
-static Resume *res; static int nres;
+/* What is remembered for single channels and films: a number for each key, the oldest first. */
+typedef struct { const char *file; struct { char *key; int val; } *e; int n; } Notes;
+static Notes resume = { "resume.txt" };         /* where to go on with films and episodes, in seconds */
+static Notes delays = { "sound.txt" };          /* how much later the sound comes, in ms */
+#define DELAY_MAX 3000
 
 /* playing */
 static int go_in;                              /* enter the section once its list is here */
@@ -58,6 +101,8 @@ static void say(const char *s) { snprintf(notice, sizeof notice, "%s", s); notic
 
 void app_say(const char *s) { say(s); }
 
+static int percent(const char *s, int least, int most, int otherwise) { int v = atoi(s); return v >= least && v <= most ? v : otherwise; }
+static int minutes(const char *s, int otherwise) { int h, m; return sscanf(s, "%d:%d", &h, &m) == 2 && h >= 0 && h < 24 && m >= 0 && m < 60 ? h * 60 + m : otherwise; }
 static int read_config(const char *file, Source *s)
 {
     FILE *f = fopen(file, "r"); char l[1200], *v; int loose = 0;
@@ -75,6 +120,16 @@ static int read_config(const char *file, Source *s)
         else if (!strcmp(l, "animations")) opt_anim = atoi(v) != 0;
         else if (!strcmp(l, "check_for_updates")) opt_update = atoi(v) != 0;
         else if (!strcmp(l, "channel_icons")) opt_icons = atoi(v) != 0;
+        else if (!strcmp(l, "theme")) { int i; for (i = 0; i < NTHEME; i++) if (!strcasecmp(v, themename[i])) theme = i; }
+        else if (!strcmp(l, "accent")) { int i; for (i = 0; i < NACCENT; i++) if (!strcasecmp(v, accents[i].name)) accent = i; }
+        else if (!strcmp(l, "light_from")) light_from = minutes(v, light_from);
+        else if (!strcmp(l, "dark_from")) dark_from = minutes(v, dark_from);
+        else if (!strcmp(l, "screen_width")) size_w = percent(v, 70, 100, 0);
+        else if (!strcmp(l, "screen_height")) size_h = percent(v, 70, 100, 0);
+        else if (!strcmp(l, "tv_shape")) { int i; for (i = 0; i < NTV; i++) if (!strcasecmp(v, tvname[i])) tv = i; }
+        else if (!strcmp(l, "picture_width")) pic_w = percent(v, 50, 200, 100);
+        else if (!strcmp(l, "picture_height")) pic_h = percent(v, 50, 200, 100);
+        else if (!strcmp(l, "picture")) { int i; for (i = 0; i < NPIC; i++) if (!strcasecmp(v, picname[i])) pic = i; }
     }
     fclose(f);
     if (!s->type && s->url[0]) s->type = s->user[0] ? SRC_XTREAM : SRC_M3U;
@@ -97,19 +152,47 @@ static void save_config(void)
 {
     FILE *f = save_open("source.txt");
     if (!f) { say("Could not save your settings."); return; }
-    fprintf(f, "type=%s\nurl=%s\nusername=%s\npassword=%s\nallow_untrusted_https=%d\nanimations=%d\ncheck_for_updates=%d\nchannel_icons=%d\n", src.type == SRC_XTREAM ? "xtream" : src.type == SRC_M3U ? "m3u" : "", src.url, src.user, src.pass, net_insecure, opt_anim, opt_update, opt_icons);
+    fprintf(f, "type=%s\nurl=%s\nusername=%s\npassword=%s\nallow_untrusted_https=%d\nanimations=%d\ncheck_for_updates=%d\nchannel_icons=%d\ntheme=%s\naccent=%s\nlight_from=%02d:%02d\ndark_from=%02d:%02d\nscreen_width=%d\nscreen_height=%d\ntv_shape=%s\npicture=%s\npicture_width=%d\npicture_height=%d\n", src.type == SRC_XTREAM ? "xtream" : src.type == SRC_M3U ? "m3u" : "", src.url, src.user, src.pass, net_insecure, opt_anim, opt_update, opt_icons, themename[theme], accents[accent].name, light_from / 60, light_from % 60, dark_from / 60, dark_from % 60, size_w, size_h, tvname[tv], picname[pic], pic_w, pic_h);
     save_close(f, "source.txt");
 }
 
+static int notes_get(const Notes *l, const char *key) { int i; for (i = 0; i < l->n; i++) if (!strcmp(l->e[i].key, key)) return l->e[i].val; return 0; }
+/* Replaces what was there; 0 forgets it. */
+static void notes_put(Notes *l, const char *key, int val)
+{
+    void *e; int i;
+    for (i = 0; i < l->n && strcmp(l->e[i].key, key); i++) ;
+    if (i < l->n) { free(l->e[i].key); memmove(l->e + i, l->e + i + 1, (l->n - i - 1) * sizeof *l->e); l->n--; }
+    if (!val || !(e = realloc(l->e, (l->n + 1) * sizeof *l->e))) return;
+    l->e = e; l->e[l->n].val = val;
+    if ((l->e[l->n].key = strdup(key))) l->n++;
+}
+static void notes_save(const Notes *l)
+{
+    FILE *f = save_open(l->file); int i;
+    if (!f) { say("Could not save. Is the hard drive full?"); return; }
+    for (i = l->n > 1000 ? l->n - 1000 : 0; i < l->n; i++) fprintf(f, "%d\t%s\n", l->e[i].val, l->e[i].key);
+    save_close(f, l->file);
+}
+static void notes_load(Notes *l)
+{
+    FILE *f = fopen(path(l->file), "r"); char s[1200], *t;
+    if (!f) return;
+    while (fgets(s, sizeof s, f)) { s[strcspn(s, "\r\n")] = 0; if ((t = strchr(s, '\t'))) notes_put(l, t + 1, atoi(s)); }
+    fclose(f);
+}
+
+static void fav_add(const char *key)
+{
+    char **p = realloc(fav, (nfav + 1) * sizeof *fav);
+    if (!p) return;
+    fav = p; if ((fav[nfav] = strdup(key))) nfav++;
+}
 static void load_lists(void)
 {
-    FILE *f = fopen(path("favourites.txt"), "r"); static char l[1200];
-    if (f) { while (fgets(l, sizeof l, f)) { l[strcspn(l, "\r\n")] = 0; if (*l) { fav = realloc(fav, (nfav + 1) * sizeof *fav); fav[nfav++] = strdup(l); } } fclose(f); }
-    f = fopen(path("resume.txt"), "r");
-    if (f) {
-        while (fgets(l, sizeof l, f)) { char *t = strchr(l, '\t'); l[strcspn(l, "\r\n")] = 0; if (t) { res = realloc(res, (nres + 1) * sizeof *res); res[nres].pos = atoll(l) * 1000000LL; res[nres++].key = strdup(t + 1); } }
-        fclose(f);
-    }
+    FILE *f = fopen(path("favourites.txt"), "r"); char l[1200];
+    if (f) { while (fgets(l, sizeof l, f)) { l[strcspn(l, "\r\n")] = 0; if (*l) fav_add(l); } fclose(f); }
+    notes_load(&resume); notes_load(&delays);
 }
 
 /* A favourite is "live:123" for Xtream; for playlists, whose addresses may change, it holds the name. */
@@ -141,7 +224,7 @@ static void toggle_fav(int kind, const Item *it)
 {
     int i = is_fav(kind, it); FILE *f;
     if (i) { free(fav[i - 1]); memmove(fav + i - 1, fav + i, (nfav - i) * sizeof *fav); nfav--; say("Removed from favourites."); }
-    else { char k[600]; snprintf(k, sizeof k, "%s:%s", kinds[kind], keyof(it)); fav = realloc(fav, (nfav + 1) * sizeof *fav); fav[nfav++] = strdup(k); say("Added to favourites."); }
+    else { char k[600]; snprintf(k, sizeof k, "%s:%s", kinds[kind], keyof(it)); fav_add(k); say("Added to favourites."); }
     fav_gen++; gen++;
     f = save_open("favourites.txt");
     if (!f) { say("Could not save your favourites."); return; }
@@ -149,23 +232,22 @@ static void toggle_fav(int kind, const Item *it)
     save_close(f, "favourites.txt");
 }
 
-static void res_key(char *o, size_t n) { snprintf(o, n, "%s:%s", play_kind == KIND_MOVIE ? "movie" : "episode", keyof(&play)); }
-static int64_t res_get(void) { char k[600]; int i; res_key(k, sizeof k); for (i = 0; i < nres; i++) if (!strcmp(res[i].key, k)) return res[i].pos; return 0; }
-static void res_save(void)
+/* the key of what is playing */
+static const char *play_key(void)
 {
-    PlayerInfo p; char k[600]; int i; FILE *f;
+    static char k[600];
+    snprintf(k, sizeof k, "%s:%s", play_kind == KIND_LIVE ? "live" : play_kind == KIND_MOVIE ? "movie" : "episode", keyof(&play));
+    return k;
+}
+static void resume_save(void)
+{
+    PlayerInfo p;
     if (play_kind == KIND_LIVE) return;
     player_info(&p);
     if (p.state != PL_PLAYING && p.state != PL_ENDED) return;
     if (p.state == PL_ENDED || (p.dur && p.pos > p.dur - p.dur / 20)) p.pos = 0;      /* finished */
     else if (p.pos < 30000000) return;
-    res_key(k, sizeof k);
-    for (i = 0; i < nres && strcmp(res[i].key, k); i++) ;
-    if (i < nres) { free(res[i].key); memmove(res + i, res + i + 1, (nres - i - 1) * sizeof *res); nres--; }
-    if (p.pos) { res = realloc(res, (nres + 1) * sizeof *res); res[nres].key = strdup(k); res[nres++].pos = p.pos; }
-    f = save_open("resume.txt"); if (!f) return;
-    for (i = nres > 500 ? nres - 500 : 0; i < nres; i++) fprintf(f, "%lld\t%s\n", (long long)(res[i].pos / 1000000), res[i].key);
-    save_close(f, "resume.txt");
+    notes_put(&resume, play_key(), (int)(p.pos / 1000000)); notes_save(&resume);
     last_save = now_us();
 }
 
@@ -312,6 +394,7 @@ static void build_view(void)
 }
 
 static int clampi(int v, int n) { return n <= 0 ? 0 : v < 0 ? 0 : v >= n ? n - 1 : v; }
+static int limit(int v, int least, int most) { return v < least ? least : v > most ? most : v; }
 static int wrapi(int v, int d, int n) { v += d; return n <= 0 ? 0 : v < 0 ? n - 1 : v >= n ? 0 : v; }
 
 /* ---- playing ---- */
@@ -335,7 +418,8 @@ static void start_play(const Item *it, int kind, int back)
     play_kind = kind; play_back = back; scr = SCR_PLAY; epg[0] = 0; last_state = -1;
     bar_show(); buffering_since = 0; last_save = play_t0 = now_us();
     icons_pause(1);
-    player_play(url, kind == KIND_LIVE, kind == KIND_LIVE ? 0 : res_get());
+    tuning = 0; toast_until = 0; toast_v = 0; tune_ms = limit(notes_get(&delays, play_key()), -DELAY_MAX, DELAY_MAX); player_delay(tune_ms);
+    player_play(url, kind == KIND_LIVE, kind == KIND_LIVE ? 0 : notes_get(&resume, play_key()) * 1000000LL);
     epg_due = kind == KIND_LIVE && *item_id(it) ? play_t0 + 700000 : 0;       /* not for every channel that is only passed by */
     dirty = 1;
 }
@@ -358,7 +442,8 @@ static void zap(int d)
     isel[tab] = n; activate(n);
 }
 
-static void stop_play(void) { res_save(); player_stop(); icons_pause(0); scr = play_back; dirty = 1; }
+static void tune_close(void);
+static void stop_play(void) { tune_close(); resume_save(); player_stop(); icons_pause(0); scr = play_back; dirty = 1; }
 
 /* ---- settings / setup ---- */
 static int form;                                /* 1 xtream, 2 m3u */
@@ -411,8 +496,41 @@ static void usb_import(void)
     say("No celltv.txt or playlist.m3u found on a USB drive.");
 }
 
-enum { S_XTREAM, S_M3U, S_USB, S_RELOAD, S_ICONS, S_ANIM, S_UPDATE, S_AUTO, S_CERT, NSET };
-static int nset(void) { return src.type ? NSET : S_USB + 1; }
+enum { S_XTREAM, S_M3U, S_USB, S_FIT, S_TV, S_RELOAD, S_ICONS, S_LOOK, S_UPDATE, S_AUTO, S_CERT, NSET,
+       S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ANIM };            /* on the page Appearance */
+static int look, looksel;                      /* that page is open */
+static const int looklist[2][5] = { { S_THEME, S_ACCENT, S_ANIM }, { S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ANIM } };
+static int nset(void) { return look ? theme == TH_TIMED ? 5 : 3 : src.type ? NSET : S_TV + 1; }
+static int set_id(int row) { return look ? looklist[theme == TH_TIMED][row] : row; }
+
+/* ---- time, theme and accent ---- */
+static void time_text(char *o, size_t n, int min)
+{
+    int h = min / 60;
+    if (clock_12) snprintf(o, n, "%d:%02d %s", h % 12 ? h % 12 : 12, min % 60, h < 12 ? "am" : "pm"); else snprintf(o, n, "%02d:%02d", h, min % 60);
+}
+static int now_min(void) { return (int)(clock_s / 60 % 1440); }
+
+/* Starts the change to the colours that are wanted now. */
+static void look_update(int at_once)
+{
+    uint32_t p[NPAL]; int m = now_min();
+    look_light = theme == TH_LIGHT;
+    if (theme == TH_TIMED && clock_s) look_light = light_from < dark_from ? m >= light_from && m < dark_from : light_from > dark_from && (m >= light_from || m < dark_from);
+    memcpy(p, themes[look_light], sizeof p);
+    p[P_ACCENT] = accents[accent].main; p[P_ACCDIM] = accents[accent].dim; p[P_ACCTEXT] = look_light ? accents[accent].text : accents[accent].main;
+    if (!memcmp(p, pal_to, sizeof p)) return;
+    memcpy(pal_from, ui_pal, sizeof pal_from); memcpy(pal_to, p, sizeof pal_to);
+    if (at_once) memcpy(ui_pal, p, sizeof p); else pal_t0 = now_us();
+    dirty = 1;
+}
+/* once a second */
+static void clock_tick(void)
+{
+    int64_t before = clock_s;
+    clock_s = plat_local_time(&clock_12, &clock_mdy);
+    if (clock_s / 60 != before / 60) { dirty = 1; look_update(0); }
+}
 static const char *setname(int i, char *right, size_t rsz)
 {
     static char b[80]; UpdateInfo u;
@@ -421,8 +539,15 @@ static const char *setname(int i, char *right, size_t rsz)
     case S_XTREAM: return "Log in with Xtream Codes";
     case S_M3U: return "Enter a playlist address (M3U)";
     case S_USB: return "Import from a USB drive";
+    case S_FIT: { int w, h; app_screen_size(&w, &h); snprintf(right, rsz, w == h ? "%d%%" : "%d%% x %d%%", w, h); return "Screen size"; }
+    case S_TV: snprintf(right, rsz, tv ? "%s" : "Automatic (%s)", tvname[tv ? tv : app_shape_usual < 1.5f ? TV_4_3 : TV_16_9]); return "TV shape";
     case S_RELOAD: return "Reload channels";
     case S_ICONS: snprintf(right, rsz, "%s", opt_icons ? "On" : "Off"); return "Channel icons";
+    case S_LOOK: snprintf(right, rsz, "%s, %s", themename[theme], accents[accent].name); return "Appearance";
+    case S_THEME: snprintf(right, rsz, "%s", themename[theme]); return "Theme";
+    case S_LIGHT: time_text(right, rsz, light_from); return "Light mode starts";
+    case S_DARK: time_text(right, rsz, dark_from); return "Dark mode starts";
+    case S_ACCENT: snprintf(right, rsz, "%s", accents[accent].name); return "Accent colour";
     case S_ANIM: snprintf(right, rsz, "%s", opt_anim ? "On" : "Off"); return "Animations";
     case S_AUTO: snprintf(right, rsz, "%s", opt_update ? "On" : "Off"); return "Look for updates at start";
     case S_CERT: snprintf(right, rsz, "%s", net_insecure ? "On" : "Off"); return "Allow untrusted HTTPS certificates";
@@ -434,6 +559,30 @@ static const char *setname(int i, char *right, size_t rsz)
     snprintf(right, rsz, "%s", u.state == UP_CHECKING ? "Checking…" : u.state == UP_CURRENT ? "Up to date" : "");
     return "Check for updates";
 }
+/* what an entry does, for the card next to it */
+static const char *sethelp(int i)
+{
+    UpdateInfo u;
+    switch (i) {
+    case S_XTREAM: return "Sign in with the server address, username and password from your TV provider.";
+    case S_M3U: return "Type the web address of a playlist, often ending in .m3u or .m3u8.";
+    case S_USB: return "Reads celltv.txt or playlist.m3u from a USB drive, so you don't have to type long addresses with the controller.";
+    case S_FIT: return "Makes all of CellTV smaller, including the picture. Use this if your TV cuts off the edges.";
+    case S_TV: return "Automatic follows the display settings of the PS3. Change this if people look too wide or too thin on every channel.";
+    case S_RELOAD: return "Gets the channel list again, with anything your provider has added. Icons are downloaded again too.";
+    case S_ICONS: return "Shows the logo of each channel in the lists. The first time, they take a moment to appear.";
+    case S_LOOK: return "Light or dark mode, the accent colour and animations.";
+    case S_THEME: return "Scheduled is light during the day and dark at night, at the times you choose.";
+    case S_LIGHT: return "The time of day when light mode begins, by the clock of your PS3.";
+    case S_DARK: return "The time of day when dark mode begins, by the clock of your PS3.";
+    case S_ACCENT: return "The colour of the highlight, the titles and the logo.";
+    case S_ANIM: return "Smooth movements and fades. Turn them off if the menu feels slow.";
+    case S_AUTO: return "Looks for a new version each time CellTV starts and tells you if there is one. It never installs anything by itself.";
+    case S_CERT: return "Connects even if a server cannot prove who it is. This is less secure, so only turn it on if your provider does not work without it.";
+    }
+    update_info(&u);
+    return u.state == UP_AVAILABLE ? "Downloads and installs the new version. Your channels and settings stay." : u.state == UP_DONE ? "The new version is used the next time you start CellTV." : "Looks for a new version of CellTV now. You decide whether to install it.";
+}
 static int up_asked;                            /* the user pressed the button, so report the result */
 static int64_t up_due;                          /* when to look for updates by itself, or 0 */
 static void setact(int i)
@@ -444,8 +593,10 @@ static void setact(int i)
     case S_XTREAM: form = 1; fstep = 0; if (src.type != SRC_XTREAM) memset(&draft, 0, sizeof draft); form_next(); break;
     case S_M3U: form = 2; form_next(); break;
     case S_USB: usb_import(); break;
+    case S_FIT: fitting = 1; app_screen_size(&size_w, &size_h); break;
+    case S_TV: tv = wrapi(tv, 1, NTV); save_config(); break;
     case S_RELOAD: icons_refresh(); source_changed(); break;
-    case S_ANIM: opt_anim = !opt_anim; save_config(); break;
+    case S_LOOK: look = 1; looksel = 0; break;
     case S_ICONS:
         opt_icons = !opt_icons; icons_told = icons_failed = 0; save_config();
         if (opt_icons && cat[0].loaded && !cat[0].with_icons) { icons_told = 1; say("Getting the icons for your channels."); }
@@ -459,6 +610,24 @@ static void setact(int i)
         else if (u.state != UP_LOADING && u.state != UP_CHECKING) update_check();
     }
     dirty = 1;
+}
+
+/* The page Appearance: every row is a value to go through, forwards or backwards. */
+static void look_input(unsigned k)
+{
+    static int changed; int d = (k & K_DOWN ? 1 : 0) - (k & K_UP ? 1 : 0), step = (k & (K_RIGHT | K_OK) ? 1 : 0) - (k & K_LEFT ? 1 : 0);
+    if (d) { looksel = wrapi(looksel, d, nset()); return; }
+    if (k & K_BACK) { look = 0; if (changed) save_config(); changed = 0; return; }
+    if (!step) return;
+    changed = 1;
+    switch (set_id(looksel)) {
+    case S_THEME: theme = wrapi(theme, step, NTHEME); break;
+    case S_LIGHT: light_from = (light_from + step * 15 + 1440) % 1440; break;
+    case S_DARK: dark_from = (dark_from + step * 15 + 1440) % 1440; break;
+    case S_ACCENT: accent = wrapi(accent, step, NACCENT); break;
+    case S_ANIM: opt_anim = !opt_anim; break;
+    }
+    look_update(0);
 }
 
 /* Tells the user about updates, but never while something is playing. */
@@ -479,9 +648,90 @@ static void update_poll(void)
     last = u.state;
 }
 
+/* ---- picture and sound ---- */
+/* the picture and the area it was shown in last, to compare shapes */
+static Frame last_f; static int last_w, last_h; static float last_shape;
+
+static void place(const Frame *f, int mode, int sw, int sh, float shape, Place *p)
+{
+    /* both shapes measured on the real screen, whose pixels are not always square */
+    float dar = mode == PIC_16_9 ? 16.f / 9 : mode == PIC_4_3 ? 4.f / 3 : mode == PIC_STRETCH ? shape : f->dar, w = sw, h = sh, lines = f->interlaced && f->h > 400 ? f->h / 2 : f->h;
+    /* 14:9 lies halfway between 4:3 and 16:9; a zoom of 4/3 turns one into the other */
+    float zoom = mode == PIC_14_9 ? 7.f / 6 : mode == PIC_ZOOM ? 4.f / 3 : 1;
+    if ((dar > shape) != (mode == PIC_FILL)) h = sh * shape / dar; else w = sw * dar / shape;
+    w *= zoom * (mode == PIC_WIDE ? 4.f / 3 : 1) * pic_w * .01f; h *= zoom * pic_h * .01f;
+    p->fx = p->fy = 0; p->fw = f->w; p->fh = lines;
+    /* what does not fit is left out on both sides alike; the graphics chip wants to begin at every 16th pixel */
+    if (w > sw) { p->fw = (int)(f->w * sw / w + .5f); p->fx = ((f->w - p->fw) / 2 + 8) & ~15; if (p->fx + p->fw > f->w) p->fx -= 16; if (p->fx < 0) p->fx = 0; w = sw; }
+    if (h > sh) { p->fh = (int)(lines * sh / h + .5f); p->fy = ((int)lines - p->fh) / 2; h = sh; }
+    p->w = (int)(w + .5f) & ~3; p->h = (int)(h + .5f) & ~3; p->x = (sw - p->w) / 2; p->y = (sh - p->h) / 2;
+}
+void app_place(const Frame *f, int sw, int sh, float shape, Place *p)
+{
+    last_f = *f; last_w = sw; last_h = sh; last_shape = shape;
+    place(f, pic, sw, sh, shape, p);
+}
+
+/* The first shape that looks like this one with what is on the screen now. Many do: a 16:9 channel on a
+ * 16:9 television has nothing to fill or to stretch. */
+static int same_as(int mode)
+{
+    int i; Place a, b;
+    if (!last_w || !last_f.w || !(last_f.dar > 0)) return mode;
+    place(&last_f, mode, last_w, last_h, last_shape, &a);
+    for (i = 0; i < mode; i++) {
+        place(&last_f, i, last_w, last_h, last_shape, &b);
+        if (abs(a.w - b.w) <= 8 && abs(a.h - b.h) <= 8 && abs(a.fw - b.fw) <= last_f.w / 100 && abs(a.fh - b.fh) <= last_f.h / 100) return i;
+    }
+    return mode;
+}
+
+#define TOAST_TIME 3000000
+/* L2: the next shape that makes a difference */
+static void next_shape(void)
+{
+    int i;
+    for (i = 0; i < NPIC; i++) { pic = wrapi(pic, 1, NPIC); if (same_as(pic) == pic) break; }
+    toast_until = now_us() + TOAST_TIME; tune_dirty = 1;
+}
+
+static void tune_close(void)
+{
+    if (tune_dirty) { save_config(); if (tune_ms != notes_get(&delays, play_key())) { notes_put(&delays, play_key(), tune_ms); notes_save(&delays); } }
+    tuning = tune_dirty = 0;
+}
+static void tune_input(unsigned k)
+{
+    int d = (k & K_UP ? 1 : 0) - (k & K_DOWN ? 1 : 0), ms = tune_ms;
+    if (k & (K_BACK | K_R2 | K_TRI | K_OK)) { tune_close(); bar_hide(); return; }
+    if (k & (K_LEFT | K_RIGHT)) { tune_sel = wrapi(tune_sel, k & K_RIGHT ? 1 : -1, NTUNE); tune_t0 = now_us(); }
+    if (k & K_L2) { tune_sel = T_SHAPE; d = -1; }
+    if (d) switch (tune_sel) {
+    case T_SHAPE: pic = wrapi(pic, -d, NPIC); tune_t0 = now_us(); break;
+    case T_WIDTH: pic_w = limit(pic_w + d, 50, 200); break;
+    case T_HEIGHT: pic_h = limit(pic_h + d, 50, 200); break;
+    case T_DELAY: ms = limit(ms + d * 50, -DELAY_MAX, DELAY_MAX); break;
+    }
+    if (k & K_SQUARE) { pic = PIC_ORIGINAL; pic_w = pic_h = 100; ms = 0; }
+    if (ms != tune_ms) player_delay(tune_ms = ms);
+    if (d || (k & K_SQUARE)) tune_dirty = 1;
+}
+
+static void fit_input(unsigned k)
+{
+    int w = (k & K_RIGHT ? 1 : 0) - (k & K_LEFT ? 1 : 0), h = (k & K_UP ? 1 : 0) - (k & K_DOWN ? 1 : 0);
+    size_w = limit(size_w + w, 70, 100); size_h = limit(size_h + h, 70, 100);
+    if (k & K_SQUARE) size_w = size_h = app_size_usual;
+    if (!(k & (K_OK | K_BACK))) return;
+    /* unchanged: keep following the screen */
+    if (size_w == app_size_usual && size_h == app_size_usual) size_w = size_h = 0;
+    fitting = 0; save_config();
+}
+
 /* ---- input ---- */
 static int bar_wanted(int64_t t)
 {
+    if (tuning) return 1;
     if (bar_off) return 0;
     return t < bar_until || last_state == PL_ENDED || (last_state == PL_BUFFERING && buffering_since && t - buffering_since > 700000);
 }
@@ -490,10 +740,15 @@ void app_input(unsigned k)
     int d = (k & K_DOWN ? 1 : 0) - (k & K_UP ? 1 : 0);
     if (!k) return;
     dirty = 1;
+    if (fitting) { fit_input(k); return; }
     if (scr == SCR_PLAY) {
         PlayerInfo p; int seek, shown = bar_wanted(now_us());
         player_info(&p);
+        if (tuning && p.state == PL_ERROR) tune_close();
+        if (tuning) { tune_input(k); return; }
         if (k & K_BACK) { stop_play(); return; }
+        if ((k & K_R2) && p.state != PL_ERROR) { tuning = 1; tune_sel = 0; tune_t0 = now_us(); toast_until = 0; return; }
+        if ((k & K_L2) && p.state != PL_ERROR) { next_shape(); return; }
         if ((k & K_TRI) || (play_kind == KIND_LIVE && (k & K_OK) && p.state != PL_ERROR)) { if (shown) bar_hide(); else bar_show(); return; }
         bar_show();
         if (k & K_SELECT) stats = !stats;
@@ -523,13 +778,13 @@ void app_input(unsigned k)
         return;
     }
     /* browse */
+    if (look) { look_input(k); return; }
     build_view();
-    if (k & (K_UP | K_DOWN | K_L2 | K_R2 | K_LEFT)) go_in = 0;
+    if (k & (K_UP | K_DOWN | K_LEFT)) go_in = 0;
     if (col == 0 && (k & (K_RIGHT | K_OK))) go_in = 1;     /* pressed while it still loads: open it when it is there */
     if (k & K_LEFT) { if (col == 2 && tab == TAB_FAV) col = 0; else if (col) col--; }
     if (k & K_RIGHT) { if (tab == TAB_SETTINGS) col = 1; else if (tab == TAB_FAV) col = nview ? 2 : 0; else if (col < 2 && cat[tab].nitems) col++; }
     if (k & K_BACK) { if (col) col = col == 2 && tab == TAB_FAV ? 0 : col - 1; }
-    if (k & (K_L2 | K_R2)) { tab = wrapi(tab, k & K_R2 ? 1 : -1, NTABS); tab_t0 = now_us(); col = 0; }
     if (col == 0) {
         if (d) { tab = wrapi(tab, d, NTABS); tab_t0 = now_us(); }
         else if (k & K_OK) {
@@ -580,9 +835,9 @@ static void glide(float *v, float to, float tau, float snap)
 /* the place of an icon, and the icon as soon as it is there */
 static void draw_icon(int x, int y, const IconView *v)
 {
-    static uint32_t blank[ICON_W * ICON_H]; float a = v->pix ? opt_anim ? (now_t - v->at) / 160000.f : 1 : 0;
-    if (!blank[0]) blank_icon(blank);
-    if (a < 1) ui_image(x, y, ICON_W, ICON_H, blank, 1);
+    static uint32_t blank[2][ICON_W * ICON_H]; int light = look_light; float a = v->pix ? opt_anim ? (now_t - v->at) / 160000.f : 1 : 0;
+    if (!blank[light][0]) blank_icon(blank[light], light);
+    if (a < 1) ui_image(x, y, ICON_W, ICON_H, blank[light], 1);
     if (!v->pix) return;
     if (a < 1) fading = 1;
     ui_image(x, y, ICON_W, ICON_H, v->pix, a);
@@ -621,7 +876,7 @@ static void draw_row(int x, int y, int w, const Row *r, const IconView *v, uint3
 
 static void draw_list(List *l, int x, int y, int w, int n, int sel, int focus, RowFn fn, IconFn icon)
 {
-    Row row[ROWS + 1]; IconView view[ROWS + 1]; int sc, hy, top, bot, i, first, m, h = ROWS * ROW;
+    Row row[ROWS + 1]; IconView iv[ROWS + 1]; int sc, hy, top, bot, i, first, m, h = ROWS * ROW;
     move_list(l, n, sel, focus);
     sc = (int)(l->scroll * ROW + .5f); hy = y + (int)(l->pos * ROW + .5f) - sc + 2; first = sc / ROW;
     for (m = 0; first + m < n && (first + m) * ROW - sc < h; m++) { row[m].right[0] = 0; row[m].star = 0; fn(first + m, &row[m]); }
@@ -635,17 +890,17 @@ static void draw_list(List *l, int x, int y, int w, int n, int sel, int focus, R
             i = away > 0 ? first + m - 1 + away : first + away;
             if (i >= 0 && i < n) url[all++] = icon(i);
         }
-        icons_view(url, all, m, view);
+        icons_view(url, all, m, iv);
     }
     ui_clip(x, y, w, h);
-    for (i = 0; i < m; i++) { int ry = y + (first + i) * ROW - sc; if (ry + 2 != hy) draw_row(x, ry, w, &row[i], icon ? &view[i] : NULL, C_TEXT, C_DIM, C_ACCENT); }
+    for (i = 0; i < m; i++) { int ry = y + (first + i) * ROW - sc; if (ry + 2 != hy) draw_row(x, ry, w, &row[i], icon ? &iv[i] : NULL, C_TEXT, C_DIM, C_ACCTEXT); }
     /* the highlight covers the rows, then their text again in dark, only inside it */
     ui_round(x, hy, w, ROW - 4, 8, ui_mix(C_PANEL, C_ACCENT, l->focus));
     top = hy < y ? y : hy; bot = hy + ROW - 4 > y + h ? y + h : hy + ROW - 4;
     if (bot > top) {
-        uint32_t c = ui_mix(C_TEXT, C_BG, l->focus), c2 = ui_mix(C_DIM, C_BG, l->focus), c3 = ui_mix(C_ACCENT, C_BG, l->focus);
+        uint32_t c = ui_mix(C_TEXT, C_ONACC, l->focus), c2 = ui_mix(C_DIM, C_ONACC, l->focus), c3 = ui_mix(C_ACCTEXT, C_ONACC, l->focus);
         ui_clip(x, top, w, bot - top);
-        for (i = 0; i < m; i++) { int ry = y + (first + i) * ROW - sc; if (ry < bot && ry + ROW > top) draw_row(x, ry, w, &row[i], icon ? &view[i] : NULL, c, c2, c3); }
+        for (i = 0; i < m; i++) { int ry = y + (first + i) * ROW - sc; if (ry < bot && ry + ROW > top) draw_row(x, ry, w, &row[i], icon ? &iv[i] : NULL, c, c2, c3); }
     }
     ui_noclip();
     if (n > ROWS) {
@@ -658,33 +913,127 @@ static int64_t scr_t0, content_t0, items_t0, notice_t0;
 static float scr_a = 1; static int scr_dir;      /* how far the current screen has arrived, and from which side */
 static void fx(float a) { ui_alpha(scr_a * a); ui_offset((int)((1 - scr_a) * 48 * scr_dir), 0); }
 
-static void hint(const char *s)
+/* ---- the buttons at the bottom ----
+ * What one needs most and Back are always on the left, everything else on the right. When they change, those
+ * that stay keep still; the others fade, and so does the text of one that now does something else. */
+#define FADE_OUT 110
+#define FADE_IN  180
+typedef struct { char key[8], text[24], before[24]; int x; int64_t in, out, changed; } Button;       /* out: when it began to leave, or 0 */
+typedef struct { Button b[16]; int n; } Buttons;
+static Buttons menu_buttons, play_buttons;
+
+/* Takes the next one, such as I_CROSS "Open     ", from a text. */
+static const char *next_button(const char *s, char *key, size_t ksz, char *text, size_t tsz)
 {
-    int note = now_t < notice_until; float a = since(notice_t0, 180);
-    ui_fill(0, UI_H - 60, UI_W, 1, C_LINE);
-    fx(a); ui_text(64, UI_H - 46 + (int)((1 - a) * 8), 19, note ? C_TEXT : C_DIM, note ? notice : s, UI_W - 128); fx(1);
+    size_t k = 0, n;
+    while (s[k] == '\xEE') k += 3;
+    n = strstr(s + k, "     ") ? (size_t)(strstr(s + k, "     ") - s - k) : strlen(s + k);
+    snprintf(key, ksz, "%.*s", (int)k, s); snprintf(text, tsz, "%.*s", (int)n, s + k);
+    s += k + n; while (*s == ' ') s++;
+    return s;
+}
+static void want_button(Buttons *l, const char *key, const char *text, int x)
+{
+    int i; Button *b;
+    for (i = 0; i < l->n; i++) {
+        b = &l->b[i];
+        if (b->x != x || b->out || strcmp(b->key, key)) continue;
+        if (strcmp(b->text, text)) { strcpy(b->before, b->text); snprintf(b->text, sizeof b->text, "%s", text); b->changed = now_t; }
+        b->in = b->in < 0 ? -b->in : b->in;                    /* still wanted */
+        return;
+    }
+    if (l->n == 16) return;
+    b = &l->b[l->n++]; memset(b, 0, sizeof *b);
+    snprintf(b->key, sizeof b->key, "%s", key); snprintf(b->text, sizeof b->text, "%s", text); b->x = x; b->in = now_t;
+}
+static void buttons(Buttons *l, int y, int size, const char *left, const char *right)
+{
+    char key[8], text[24]; int i, x = 64, leaving = 0, first = l->n == 0; const char *s;
+    for (i = 0; i < l->n; i++) l->b[i].in = -l->b[i].in;       /* negative: nobody asked for it yet */
+    for (s = left; s && *s; ) {
+        s = next_button(s, key, sizeof key, text, sizeof text); want_button(l, key, text, x);
+        /* Cross has many meanings; the ones after it should not move because of that */
+        x += ui_text_w(size, key) + ui_text_w(size, !strcmp(key, I_CROSS) ? "Select" : text) + size * 5 / 4;
+    }
+    if (right) for (x = UI_W - 64 - ui_text_w(size, right), s = right; *s; ) {
+        const char *at = s;
+        s = next_button(s, key, sizeof key, text, sizeof text); want_button(l, key, text, x);
+        { char all[64]; snprintf(all, sizeof all, "%.*s", (int)(s - at), at); x += ui_text_w(size, all); }
+    }
+    for (i = 0; i < l->n; i++) {
+        Button *b = &l->b[i];
+        if (b->in < 0) { b->in = -b->in; if (!b->out) b->out = now_t; }
+        if (b->out && since(b->out, FADE_OUT) >= 1) { memmove(b, b + 1, (--l->n - i) * sizeof *b); i--; continue; }
+        leaving |= b->out != 0;
+    }
+    for (i = 0; i < l->n; i++) {
+        Button *b = &l->b[i]; int kw = ui_text_w(size, b->key); float a, t = 1;
+        if (leaving && b->in == now_t) b->in += FADE_OUT * 1000;       /* first make room */
+        a = b->out ? 1 - since(b->out, FADE_OUT) : since(b->in, first ? 240 : FADE_IN);
+        s = b->text;
+        if (b->changed) {
+            if (now_t - b->changed < FADE_OUT * 1000 && opt_anim) { s = b->before; t = 1 - since(b->changed, FADE_OUT); }
+            else t = since(b->changed + FADE_OUT * 1000, FADE_IN);
+        }
+        ui_alpha(a); ui_text(b->x, y, size, C_DIM, b->key, 0);
+        ui_alpha(a * t); ui_text(b->x + kw, y, size, C_DIM, s, 0);
+    }
+    ui_alpha(1);
 }
 
-/* Wraps at spaces, centred around cx. Returns the bottom. */
-static int para(int cx, int y, int w, int size, uint32_t c, const char *s)
+static void hint(const char *left, const char *right)
+{
+    int said = now_t < notice_until; float a;
+    ui_offset(0, 0); ui_alpha(1);
+    ui_fill(0, UI_H - 60, UI_W, 1, C_LINE);
+    buttons(&menu_buttons, UI_H - 46, 19, said ? NULL : left, said ? NULL : right);
+    a = said ? since(notice_t0 + FADE_OUT * 1000, FADE_IN) : 1 - since(notice_t0, FADE_OUT);
+    ui_alpha(a); if (a > 0) ui_text(64, UI_H - 46, 19, C_TEXT, notice, UI_W - 128);
+    fx(1);
+}
+
+/* the date in the order that the console is set to */
+static void date_text(char *o, size_t n, int whole)
+{
+    time_t t = clock_s; struct tm *d = gmtime(&t); char day[16], mon[16];
+    strftime(day, sizeof day, whole ? "%A" : "%a", d); strftime(mon, sizeof mon, whole ? "%B" : "%b", d);
+    if (clock_mdy) snprintf(o, n, "%s, %s %d", day, mon, d->tm_mday); else snprintf(o, n, "%s %d %s", day, d->tm_mday, mon);
+}
+/* date and time, at the upper right of the menu */
+static void draw_clock(void)
+{
+    char t[48];
+    if (!clock_s) return;
+    time_text(t, sizeof t, now_min()); ui_text(UI_W - 58 - ui_text_w(30, t), 28, 30, C_TEXT, t, 0);
+    date_text(t, sizeof t, 1); ui_text(UI_W - 58 - ui_text_w(18, t), 62, 18, C_DIM, t, 0);
+}
+
+/* Wraps at spaces, from x on or, if centred, around x. c < 0: only measures. Returns the bottom. */
+static int wrapped(int x, int y, int w, int size, int64_t c, const char *s, int centred)
 {
     char l[320];
     while (*s) {
-        int n = 0, last = 0;
-        while (s[n] && n < 319) { l[n] = s[n]; l[n + 1] = 0; if (s[n] == ' ' || !s[n + 1]) { int keep = s[n + 1] ? n : n + 1; l[keep] = 0; if (ui_text_w(size, l) > w && last) break; last = n + 1; l[n] = s[n]; } n++; }
-        if (!last) last = n;
-        memcpy(l, s, last); l[last] = 0;
-        if (last && l[last - 1] == ' ') l[last - 1] = 0;      /* a trailing space must not make it too wide */
-        ui_text(cx - ui_text_w(size, l) / 2, y, size, c, l, w);
-        s += last; y += size + 8;
+        int n, end = 0;
+        for (n = 0; n < 319 && s[n]; n++) {
+            l[n] = s[n]; l[n + 1] = 0;
+            if (s[n + 1] && s[n + 1] != ' ') continue;
+            if (end && ui_text_w(size, l) > w) break;
+            end = n + 1;
+        }
+        if (!end) end = n;
+        l[end] = 0;
+        if (c >= 0) ui_text(centred ? x - ui_text_w(size, l) / 2 : x, y, size, (uint32_t)c, l, w);
+        s += end; while (*s == ' ') s++;
+        y += size + 8;
     }
     return y;
 }
+static int para(int cx, int y, int w, int size, uint32_t c, const char *s) { return wrapped(cx, y, w, size, c, s, 1); }
 
 static int spinning;
-static void spinner(int cx, int cy, int r) { if (opt_anim) { ui_spinner(cx, cy, r, C_ACCENT, (now_t % 900000) / 900000.f); spinning = 1; } }
+static void spinner(int cx, int cy, int r) { if (opt_anim) { ui_spinner(cx, cy, r, C_ACCTEXT, (now_t % 900000) / 900000.f); spinning = 1; } }
 
-static void row_set(int i, Row *r) { r->text = setname(i, r->right, sizeof r->right); }
+static void row_set(int i, Row *r) { r->text = setname(set_id(i), r->right, sizeof r->right); }
 static void row_tab(int i, Row *r) { r->text = tabname[i]; }
 static void row_group(int i, Row *r)
 {
@@ -700,36 +1049,71 @@ static void row_item(int i, Row *r)
 static void row_ep(int i, Row *r) { const Item *it = &eps.items[i]; snprintf(r->right, sizeof r->right, "%s", eps.groups[it->group].name); r->text = it->name; }
 static const char *icon_item(int i) { return vitem(i, NULL)->icon; }
 
+/* What the chosen setting does: a card that fades in beside the list as soon as the highlight rests. */
+static int help_id = -1; static int64_t help_t0;
+static float help_fade(int id)
+{
+    if (id != help_id) { help_t0 = now_t + (help_id < 0 ? 0 : 120000); help_id = id; }
+    return since(help_t0, 260);
+}
+static void draw_help(int y0, int row, int shown)
+{
+    enum { X = 866, W = UI_W - 58 - X, PAD = 20 }; int id = set_id(row), i, bottom, h, y, x; char s[240]; float a, was = scr_a;
+    if (!shown) { help_id = -1; return; }          /* before the fade begins: it asks for more pictures */
+    a = help_fade(id);
+    snprintf(s, sizeof s, "%s%s", sethelp(id), id <= S_USB ? " This replaces the channels you have now." : "");
+    bottom = wrapped(0, 0, W - 2 * PAD, 20, -1, s, 0) - 8 + 2 * PAD; h = bottom + (id == S_ACCENT ? 42 : 0); y = y0 + row * ROW + 2; x = X + (int)((1 - a) * 16);
+    if (y + h > y0 + ROWS * ROW - 10) y = y0 + ROWS * ROW - 10 - h;
+    ui_alpha(was * a);
+    ui_round(x, y, W, h, 8, C_PANEL); ui_round(x, y, 5, h, 2, C_ACCENT);
+    wrapped(x + PAD, y + PAD - 2, W - 2 * PAD, 20, C_TEXT, s, 0);
+    if (id == S_ACCENT) for (i = 0; i < NACCENT; i++) {
+        int cx = x + PAD + 14 + i * 40, cy = y + bottom + 10;
+        if (i == accent) { ui_round(cx - 16, cy - 16, 32, 32, 16, C_TEXT); ui_round(cx - 14, cy - 14, 28, 28, 14, C_PANEL); }
+        ui_round(cx - 11, cy - 11, 22, 22, 11, accents[i].main);
+    }
+    ui_alpha(was);
+}
+
 static void draw_setup(void)
 {
-    ui_text(340, 110, 54, C_ACCENT, APP_NAME, 0);
-    ui_text(340, 180, 24, C_TEXT, "Add your TV provider or playlist to begin.", 0);
-    draw_list(&l_set, 324, 240, 620, nset(), setsel, 1, row_set, NULL);
-    ui_text(340, 420, 20, C_DIM, "Typing long addresses is slow on a controller. Instead, put a file named", 0);
-    ui_text(340, 448, 20, C_DIM, "celltv.txt or playlist.m3u on a USB drive and choose Import.", 0);
-    hint(I_UPDOWN "Move     " I_CROSS "Select");
+    float a;
+    ui_logo(338, 70, 72); ui_text(432, 80, 54, C_ACCTEXT, APP_NAME, 0);
+    ui_text(340, 160, 24, C_TEXT, "Add your TV provider or playlist to begin.", 0);
+    draw_list(&l_set, 324, 214, 620, nset(), setsel, 1, row_set, NULL);
+    a = help_fade(setsel); ui_alpha(scr_a * a);
+    wrapped(340 + (int)((1 - a) * 16), 462, 600, 21, C_DIM, sethelp(setsel), 0);
+    ui_alpha(scr_a);
+    draw_clock();
+    hint(I_CROSS "Select", I_UPDOWN "Move");
 }
 
 static void draw_browse(void)
 {
-    static int last_tab = -1, last_group = -1; int i, y0 = 96, n; char t[96]; float a;
+    static int last_tab = -1, last_group = -1, last_look; int i, y0 = 96, n; char t[200]; float a;
     build_view();
-    if (tab != last_tab) { last_tab = tab; last_group = gsel[tab]; content_t0 = now_t; l_group.ready = l_item.ready = l_set.ready = 0; }
+    if (tab != last_tab || look != last_look) { last_tab = tab; last_look = look; last_group = gsel[tab]; content_t0 = now_t; l_group.ready = l_item.ready = l_set.ready = 0; }
     else if (gsel[tab] != last_group) { last_group = gsel[tab]; items_t0 = now_t; l_item.ready = 0; }
-    ui_text(64, 34, 34, C_ACCENT, APP_NAME, 0);
+    ui_logo(62, 30, 42); ui_text(118, 34, 34, C_ACCTEXT, APP_NAME, 0);
+    draw_clock();
     draw_list(&l_tab, 48, y0, 190, NTABS, tab, col == 0, row_tab, NULL);
     a = since(content_t0, 200);                    /* a new section fades in and rises a little */
     fx(a); y0 += (int)((1 - a) * 14);
-    ui_text(tab == TAB_SETTINGS ? 286 : 278, 44, 26, C_TEXT, tabname[tab], 0);
+    ui_text(tab == TAB_SETTINGS ? 286 : 278, 44, 26, C_TEXT, look ? "Settings  \xE2\x80\xBA  Appearance" : tabname[tab], 0);
     if (tab == TAB_SETTINGS) {
-        int y = y0 + NSET * ROW + 18;
-        draw_list(&l_set, 270, y0, 640, nset(), setsel, col == 1, row_set, NULL);
-        ui_text(286, y, 20, C_DIM, src.type == SRC_XTREAM ? "Connected with Xtream Codes" : src.type == SRC_M3U ? "Using a playlist" : "", 0);
-        if (src.type && src.url[0] == 'h') { const char *h = strstr(src.url, "://"); char b[128]; snprintf(b, sizeof b, "%.*s", h ? (int)strcspn(h + 3, "/") : 0, h ? h + 3 : ""); ui_text(286, y + 27, 20, C_DIM, strrchr(b, '@') ? strrchr(b, '@') + 1 : b, 700); }
-        if (expiry[0] && atol(expiry) > 0) { time_t e = atol(expiry); struct tm *x = gmtime(&e); strftime(t, sizeof t, "Subscription ends %d %b %Y", x); ui_text(286, y + 54, 20, C_DIM, t, 0); }
-        ui_text(286, 618, 18, C_DIM, APP_NAME " " APP_VERSION " is based on OpenTV and is free software (GPL v3 or later). No warranty.", 0);
+        draw_list(&l_set, 270, y0, 566, nset(), look ? looksel : setsel, col == 1, row_set, NULL);
+        if (src.type && !look) {
+            const char *h = src.url[0] == 'h' ? strstr(src.url, "://") : NULL; char b[128], e[48] = "";
+            snprintf(b, sizeof b, "%.*s", h ? (int)strcspn(h + 3, "/") : 0, h ? h + 3 : "");
+            if (atol(expiry) > 0) { time_t x = atol(expiry); strftime(e, sizeof e, "     Subscription ends %d %b %Y", gmtime(&x)); }
+            snprintf(t, sizeof t, "%s%s%s%s", src.type == SRC_XTREAM ? "Connected with Xtream Codes" : "Using a playlist", b[0] ? ": " : "", strrchr(b, '@') ? strrchr(b, '@') + 1 : b, e);
+            ui_text(286, y0 + NSET * ROW + 10, 19, C_DIM, t, 920);
+        }
+        if (!look) ui_text(286, 622, 18, C_DIM, APP_NAME " " APP_VERSION " is based on OpenTV and is free software (GPL v3 or later). No warranty.", 0);
+        draw_help(y0, look ? looksel : setsel, col == 1);
         fx(1);
-        hint(I_CROSS "Select     " I_CIRCLE "Back");
+        if (look) hint(I_LEFTRIGHT "Change     " I_CIRCLE "Back", NULL);
+        else hint(col ? I_CROSS "Select     " I_CIRCLE "Back" : I_CROSS "Open", NULL);
         return;
     }
     if (tab != TAB_FAV && cat[tab].nitems) draw_list(&l_group, 262, y0, 330, cat[tab].ngroups + 1, gsel[tab], col == 1, row_group, NULL);
@@ -750,24 +1134,78 @@ static void draw_browse(void)
         if (lists && !busy && loaderr[n][0]) para(760, i + 10, 700, 20, C_DIM, "Press " I_CROSS "to try again, or change the login under Settings.");
     }
     fx(1);
-    hint(col == 2 ? I_CROSS "Play     " I_SQUARE "Favourite     " I_L1 I_R1 "Page     " I_CIRCLE "Back"
-                  : I_CROSS "Open     " I_L1 I_R1 "Page     " I_L2 I_R2 "Switch section" );
+    /* only what does something here */
+    if (col == 2 && isel[tab] < nview) vitem(isel[tab], &i); else i = -1;
+    if (col == 2) hint(i == KIND_SERIES ? I_CROSS "Open     " I_CIRCLE "Back" : I_CROSS "Play     " I_CIRCLE "Back", I_SQUARE "Favourite     " I_L1 I_R1 "Page");
+    else if (col == 1) hint(I_CROSS "Open     " I_CIRCLE "Back", I_L1 I_R1 "Page");
+    else hint(I_CROSS "Open", NULL);
 }
 
 static void draw_episodes(void)
 {
-    ui_text(80, 40, 28, C_ACCENT, "Episodes", 0);
+    ui_text(80, 40, 28, C_ACCTEXT, "Episodes", 0);
+    draw_clock();
     draw_list(&l_ep, 64, 96, UI_W - 140, eps.nitems, epsel, 1, row_ep, NULL);
-    hint(I_CROSS "Play     " I_L1 I_R1 "Page     " I_CIRCLE "Back");
+    hint(I_CROSS "Play     " I_CIRCLE "Back", I_L1 I_R1 "Page");
 }
 
 static void hms(char *o, size_t n, int64_t us) { int s = us / 1000000; if (s >= 3600) snprintf(o, n, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60); else snprintf(o, n, "%d:%02d", s / 60, s % 60); }
 
 #define STRIP 560
+/* four values side by side, so that the panel is no higher than the bar and most of the picture stays in view */
+static void draw_tune(float fade)
+{
+    static const char *const what[NTUNE] = { I_SHAPE "Shape", I_WIDTH "Width", I_HEIGHT "Height", I_SOUND "Sound" };
+    int i, w = (UI_W - 128 - 3 * 16) / NTUNE; char v[NTUNE][32], t[200]; const char *s; float a;
+    snprintf(v[T_SHAPE], sizeof v[0], "%s", picname[pic]);
+    snprintf(v[T_WIDTH], sizeof v[0], "%d%%", pic_w); snprintf(v[T_HEIGHT], sizeof v[0], "%d%%", pic_h);
+    if (!tune_ms) snprintf(v[T_DELAY], sizeof v[0], "On time");
+    else snprintf(v[T_DELAY], sizeof v[0], "%d.%02d s %s", abs(tune_ms) / 1000, abs(tune_ms) % 1000 / 10, tune_ms > 0 ? "later" : "earlier");
+    ui_alpha(fade);
+    for (i = 0; i < NTUNE; i++) {
+        int x = 64 + i * (w + 16), on = i == tune_sel;
+        ui_round(x, STRIP + 14, w, 74, 8, on ? C_ACCENT : C_PANEL);
+        ui_text(x + 16, STRIP + 22, 18, on ? C_ONACC : C_DIM, what[i], 0);
+        ui_text(x + 16, STRIP + 47, 28, on ? C_ONACC : C_TEXT, v[i], w - 32);
+    }
+    if (tune_sel == T_SHAPE && (i = same_as(pic)) != pic) { snprintf(t, sizeof t, "%s This channel already fits, so it looks the same as %s.", picwhat[pic], picname[i]); s = t; }
+    else s = tune_sel == T_SHAPE ? picwhat[pic] : tune_sel == T_WIDTH ? "Makes the picture wider or narrower, on top of the shape you chose." : tune_sel == T_HEIGHT ? "Makes the picture taller or flatter, on top of the shape you chose."
+                         : "Only for this channel. If you hear people before their lips move, choose later.";
+    a = since(tune_t0, 220);
+    ui_alpha(a * fade); ui_text(64 + (int)((1 - a) * 12), STRIP + 97, 19, C_TEXT, s, UI_W - 128); ui_alpha(1);
+    if (now_t < notice_until) ui_text(64, STRIP + 128, 18, C_TEXT, notice, UI_W - 128);
+    else buttons(&play_buttons, STRIP + 128, 18, I_LEFTRIGHT "Choose     " I_UPDOWN "Change     " I_CIRCLE "Done", I_SQUARE "Reset all");
+}
+
+/* The label at the top that names the shape of the picture. y: where its upper edge is. */
+static void draw_toast(int y)
+{
+    char t[64];
+    ui_fill(TOAST_X, y, TOAST_W, TOAST_H, C_SURFACE); ui_fill(TOAST_X, y + TOAST_H - 2, TOAST_W, 2, C_ACCENT);
+    if (pic_w == 100 && pic_h == 100) snprintf(t, sizeof t, "%s", picname[pic]); else snprintf(t, sizeof t, "%s     %d%% x %d%%", picname[pic], pic_w, pic_h);
+    ui_text(UI_W / 2 - ui_text_w(33, t) / 2, y + 12, 33, C_ACCTEXT, t, TOAST_W - 32);
+    ui_text(UI_W / 2 - ui_text_w(19, picwhat[pic]) / 2, y + 57, 19, C_TEXT, picwhat[pic], TOAST_W - 32);
+}
+
+/* The user makes the frame smaller until all of it is on the screen. */
+static void draw_fit(void)
+{
+    /* not at the very edge, whose colour is spread over the rest of the screen */
+    enum { E = 18, L = 72, R = UI_W - E, B = UI_H - E }; int i, w, h; char t[64];
+    ui_fill(E, E, R - E, 2, C_ACCDIM); ui_fill(E, B - 2, R - E, 2, C_ACCDIM); ui_fill(E, E, 2, B - E, C_ACCDIM); ui_fill(R - 2, E, 2, B - E, C_ACCDIM);
+    for (i = 0; i < 4; i++) { ui_fill(i & 1 ? R - L : E, i & 2 ? B - 10 : E, L, 10, C_ACCENT); ui_fill(i & 1 ? R - 10 : E, i & 2 ? B - L : E, 10, L, C_ACCENT); }
+    ui_logo(UI_W / 2 - 43, 170, 80);
+    para(UI_W / 2, 290, 900, 30, C_TEXT, "Make the frame smaller until you can see all four corners.");
+    para(UI_W / 2, 505, 900, 19, C_DIM, "This changes the size of everything: the menu and the picture.");
+    app_screen_size(&w, &h); snprintf(t, sizeof t, "Width %d%%     Height %d%%", w, h);
+    para(UI_W / 2, 350, 900, 25, C_ACCTEXT, t);
+    para(UI_W / 2, 430, 900, 21, C_DIM, I_LEFTRIGHT "Width     " I_UPDOWN "Height     " I_SQUARE "Reset     " I_CROSS "Done");
+}
+
 static void draw_play(const PlayerInfo *p, int whole)
 {
     char t[320]; const char *st = p->state == PL_OPENING ? "Connecting…" : p->state == PL_ENDED ? "The end" : p->paused ? "Paused" : p->state == PL_BUFFERING ? "Loading…" : "";
-    float a; int x = 64; IconView v;
+    float a, fade; int x = 64, right = UI_W - 64; IconView v; static int tune_seen; static int64_t swapped;
     if (whole) {
         ui_offset(0, 0);
         if (p->state == PL_ERROR) { int y = para(640, 240, 860, 27, C_ERROR, p->msg); para(640, y + 18, 860, 21, C_DIM, play_kind == KIND_LIVE ? I_CROSS "Try again     " I_UPDOWN "Other channel     " I_CIRCLE "Back" : I_CROSS "Try again     " I_CIRCLE "Back"); }
@@ -777,17 +1215,26 @@ static void draw_play(const PlayerInfo *p, int whole)
     }
     ui_alpha(1);
     ui_fill(0, STRIP, UI_W, UI_H - STRIP, C_SURFACE); ui_fill(0, STRIP, UI_W, 2, C_ACCDIM);
-    a = since(play_t0, 220); ui_alpha(a);          /* a new channel's name fades in */
+    if (tuning != tune_seen && (tuning || bar_wanted(now_t))) { tune_seen = tuning; swapped = now_t; }        /* the panel stays while it slides away */
+    fade = since(swapped, 240);
+    if (tune_seen && p->state != PL_ERROR) { draw_tune(fade); return; }
+    ui_alpha(fade);
+    if (clock_s) {
+        time_text(t, sizeof t, now_min()); right -= ui_text_w(27, t); ui_text(right, STRIP + 20, 27, C_TEXT, t, 0); right -= 28;
+        date_text(t, sizeof t, 0); ui_text(UI_W - 64 - ui_text_w(19, t), STRIP + 57, 19, C_DIM, t, 0);
+    }
+    ui_text(right - ui_text_w(22, st), STRIP + 24, 22, C_ACCTEXT, st, 0);
+    a = since(play_t0, 220) * fade; ui_alpha(a);          /* a new channel's name fades in */
     icons_view(&play.icon, 1, 1, &v);
     if (opt_icons && v.known) { draw_icon(x, STRIP + 21, &v); x += ICON_W + 16; }
-    ui_text(x, STRIP + 20, 30, C_TEXT, play.name, 964 - x);
-    ui_alpha(1);
-    ui_text(UI_W - 64 - ui_text_w(22, st), STRIP + 26, 22, C_ACCENT, st, 0);
-    if (now_t < notice_until) ui_text(64, STRIP + 64, 20, C_TEXT, notice, UI_W - 128);
+    ui_text(x, STRIP + 20, 30, C_TEXT, play.name, 930 - x);
+    ui_alpha(fade * since(notice_t0, 200));
+    if (now_t < notice_until) ui_text(64, STRIP + 62, 20, C_TEXT, notice, 980);
     else if (stats) {
         snprintf(t, sizeof t, "%s  |  %s  |  %.1f fps  |  shown %d, skipped %d  |  buffer %d kB, sound %d ms", p->video[0] ? p->video : "no picture", p->audio[0] ? p->audio : "no sound", p->fps, p->shown, p->dropped, p->vq, p->aq);
-        ui_text(64, STRIP + 64, 19, C_DIM, t, UI_W - 128);
-    } else if (play_kind == KIND_LIVE) ui_text(64, STRIP + 64, 21, C_DIM, epg, UI_W - 128);
+        ui_text(64, STRIP + 62, 18, C_DIM, t, 1010);
+    } else if (play_kind == KIND_LIVE) ui_text(64, STRIP + 62, 21, C_DIM, epg, 980);
+    ui_alpha(fade);
     if (play_kind != KIND_LIVE && p->dur > 0) {
         char e[32], b[32]; int w = UI_W - 128 - 220;
         hms(e, sizeof e, p->pos); hms(b, sizeof b, p->dur);
@@ -795,10 +1242,16 @@ static void draw_play(const PlayerInfo *p, int whole)
         ui_round(174, STRIP + 100, w, 8, 4, C_LINE);
         w = (int)(w * (double)p->pos / p->dur); if (w > 8) ui_round(174, STRIP + 100, w > UI_W - 348 ? UI_W - 348 : w, 8, 4, C_ACCENT);
     }
+    ui_alpha(1);
     if (p->state == PL_ERROR) return;               /* the buttons are explained above already */
-    if (play_kind == KIND_LIVE) ui_text(64, STRIP + 124, 18, C_DIM, I_UPDOWN "Channel     " I_SQUARE "Favourite     " I_SELECT "Details     " I_TRI "Hide     " I_CIRCLE "Back", 0);
-    else { snprintf(t, sizeof t, I_CROSS "%s     " I_LEFTRIGHT "Skip     " I_L1 I_R1 "5 min     " I_SELECT "Details     " I_TRI "Hide     " I_CIRCLE "Back", p->paused ? "Play" : p->state == PL_ENDED ? "Close" : "Pause"); ui_text(64, STRIP + 124, 18, C_DIM, t, 0); }
+    if (play_kind == KIND_LIVE) buttons(&play_buttons, STRIP + 128, 18, I_UPDOWN "Channel     " I_CIRCLE "Back", I_SQUARE "Favourite     " I_L2 "Aspect ratio     " I_R2 "Picture and sound     " I_SELECT "Details     " I_TRI "Hide");
+    else {
+        snprintf(t, sizeof t, I_CROSS "%s     " I_CIRCLE "Back     " I_LEFTRIGHT "Skip     " I_L1 I_R1 "5 min", p->paused ? "Play" : p->state == PL_ENDED ? "Close" : "Pause");
+        buttons(&play_buttons, STRIP + 128, 18, t, I_L2 "Aspect ratio     " I_R2 "Picture and sound     " I_SELECT "Details     " I_TRI "Hide");
+    }
 }
+
+int app_toast(void) { float v = toast_v; return (int)(v * v * (3 - 2 * v) * TOAST_H); }
 
 static int video_on_screen;
 static float bar_v;                             /* 0 = the bar is away, 1 = fully there */
@@ -815,16 +1268,15 @@ static struct { double sum; float avg, max; int n; } cost;
 
 int app_draw(uint32_t *pix)
 {
-    static int64_t tick, last, tidied; static int was, fresh, drawn_scr = -1; PlayerInfo p; int64_t t = now_us(), t2; float f;
-    int bar = 0;
+    static int64_t tick, last, tidied; static int was, fresh, drawn_scr = -1; int moved; PlayerInfo p; int64_t t = now_us(), t2; float f;
     now_t = t;
     dt = last ? (t - last) / 1e6f : 0; last = t;
     if (dt > .05f) dt = .05f;
     job_poll(); update_poll();
     if (icons_poll(opt_icons)) fresh = 1;
-    if (t - tidied > 1000000) { http_tidy(0); tidied = t; }
+    if (t - tidied > 1000000) { http_tidy(0); clock_tick(); tidied = t; }
     if (scr == SCR_PLAY) {
-        int v; float to;
+        int v, bar; float to;
         player_info(&p);
         v = p.shown > 0 && p.state != PL_ERROR && p.state != PL_OPENING;
         if (p.state != last_state || v != video_on_screen) {
@@ -832,33 +1284,48 @@ int app_draw(uint32_t *pix)
             if (v && !video_on_screen) { bar_v = 1; if (!bar_off) bar_show(); }        /* five seconds from the first picture */
             last_state = p.state; video_on_screen = v; dirty = 1;
         }
-        if (p.state == PL_PLAYING && play_kind != KIND_LIVE && t - last_save > 60000000) res_save();
+        if (p.state == PL_PLAYING && play_kind != KIND_LIVE && t - last_save > 60000000) resume_save();
         bar = bar_wanted(t); to = bar;
         if (bar && bar_v <= 0) dirty = 1;           /* it may show old contents */
         if (!opt_anim) bar_v = to;
         else if (bar_v < to) { bar_v += dt / .22f; if (bar_v > 1) bar_v = 1; }
         else if (bar_v > to) { bar_v -= dt / .25f; if (bar_v < 0) bar_v = 0; }
+        if (toast_until && t >= toast_until) { toast_until = 0; if (!tuning) tune_close(); }      /* also saves the choice */
+        if (!opt_anim) toast_v = toast_until != 0;
+        else if (toast_until) { toast_v += dt / .2f; if (toast_v > 1) toast_v = 1; }
+        else { toast_v -= dt / .25f; if (toast_v < 0) toast_v = 0; }
         if (t - tick > 500000 && (bar || !v)) dirty = 1;
-        if (v && !bar) { was = t < notice_until; if (!dirty || bar_v <= 0) dirty = moving = fading = fresh = 0; }        /* nothing of it can be seen */
+        if (!v && toast_v > 0 && toast_v < 1) dirty = 1;
+        if (v && !bar && toast_v <= 0 && !toast_until) { was = t < notice_until; if (!dirty || bar_v <= 0) dirty = moving = fading = fresh = 0; }        /* nothing of it can be seen */
     } else if (video_on_screen) { video_on_screen = 0; dirty = 1; }
     if (job && scr != SCR_PLAY && t - tick > 300000) dirty = 1;
     if ((t < notice_until) != was) { was = t < notice_until; notice_t0 = t; dirty = 1; }
     if (moving && t - tick > (cost.avg > 11 ? 30000 : 0)) dirty = 1;       /* a slow console gets half as many steps */
     if ((spinning || fading || fresh) && t - tick > 32000) dirty = 1;
     if (!dirty) return 0;
-    dirty = moving = spinning = fading = fresh = 0; tick = t;
+    moved = moving; dirty = moving = spinning = fading = fresh = 0;
+    /* movements go on from the last picture, which a slow console may have skipped some refreshes ago */
+    if (moved && t - tick > dt * 1e6f) dt = t - tick < 50000 ? (t - tick) / 1e6f : .05f;
+    tick = t;
     if (scr != drawn_scr) {
+        if (scr == SCR_PLAY || drawn_scr == SCR_PLAY) menu_buttons.n = play_buttons.n = 0;
         scr_dir = scr == SCR_EPISODES ? 1 : drawn_scr == SCR_EPISODES && scr == SCR_BROWSE ? -1 : 0;
         l_ep.ready = 0; drawn_scr = scr; scr_t0 = t;
     }
+    if (pal_t0) { float a = since(pal_t0, 350); int i; for (i = 0; i < NPAL; i++) ui_pal[i] = ui_mix(pal_from[i], pal_to[i], a); if (a >= 1) pal_t0 = 0; }
     ui_target(pix); ui_noclip(); ui_alpha(1); ui_offset(0, 0);
     scr_a = since(scr_t0, 240);
     if (scr != SCR_PLAY || !video_on_screen) ui_fill(0, 0, UI_W, UI_H, C_BG);
     fx(1);
-    if (scr == SCR_SETUP) draw_setup();
+    if (fitting) { fx(1); ui_alpha(1); ui_offset(0, 0); draw_fit(); }
+    else if (scr == SCR_SETUP) draw_setup();
     else if (scr == SCR_BROWSE) draw_browse();
     else if (scr == SCR_EPISODES) draw_episodes();
-    else { ui_offset(0, 0); draw_play(&p, !video_on_screen); }
+    else {
+        ui_offset(0, 0); draw_play(&p, !video_on_screen);
+        ui_offset(0, 0); ui_alpha(1);
+        if (video_on_screen) draw_toast(0); else if (toast_v > 0) draw_toast(app_toast() - TOAST_H);
+    }
     t2 = now_us(); f = (t2 - t) / 1000.f;
     cost.sum += f; cost.n++; cost.avg += (f - cost.avg) * .1f;
     if (f > cost.max && cost.n > 30) cost.max = f;      /* the first ones load letters */
@@ -870,6 +1337,7 @@ void app_init(void)
 {
     ui_init(); load_lists();
     if (read_config(path("source.txt"), &src)) source_changed(); else { memset(&src, 0, sizeof src); scr = SCR_SETUP; }
+    clock_s = plat_local_time(&clock_12, &clock_mdy); look_update(1);
     up_due = now_us() + 3000000;
 }
 
@@ -877,6 +1345,7 @@ void app_shutdown(void)
 {
     int i; Job *j;
     if (scr == SCR_PLAY) stop_play();
+    if (look) save_config();
     job_drop(); update_stop(); icons_stop();
     /* a thread can be stuck looking up a name: that is not worth waiting for */
     for (i = 0; i < 200 && (j = given_up); ) if (j->done) { given_up = j->next; thread_join(j->t); job_free(j); } else { sleep_us(10000); i++; }

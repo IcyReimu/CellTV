@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.3.2"
+#define APP_VERSION "0.4.0"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -24,6 +24,8 @@ void    thread_join(Thread *t);
 int64_t now_us(void);
 void    sleep_us(int us);
 int     plat_random(unsigned char *buf, size_t n);
+/* The console's local time, in seconds since 1970, or 0. h12, mdy: how the user wants to see time and date. */
+int64_t plat_local_time(int *h12, int *mdy);
 void    plat_memory(int *used_kb, int *heap_kb);
 void    plat_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 extern const char *plat_data_dir;            /* ends with '/' */
@@ -140,7 +142,7 @@ Shrinker *shrinker_new(void);
 /* PNG, JPEG, WebP or GIF to a finished tile (ARGB, with round corners). file must be followed by 64 zero
  * bytes. Returns 0 if it is no usable picture, or if *stop was set meanwhile. */
 int   shrink_icon(Shrinker *s, const uint8_t *file, int n, uint32_t *tile, volatile int *stop);
-void  blank_icon(uint32_t *tile);            /* for channels without an icon, or while it is not here yet */
+void  blank_icon(uint32_t *tile, int light);  /* for channels without an icon, or while it is not here yet */
 
 /* ---- icons.c: channel icons. All of it is for the main thread and returns at once. ---- */
 #define ICONS_MAX 64
@@ -181,6 +183,7 @@ Frame *player_frame(void);         /* main thread, once per refresh: frame to sh
 void  player_info(PlayerInfo *i);
 void  player_pause(int on);
 void  player_seek(int64_t to_us);
+void  player_delay(int ms);        /* how much later the sound comes; less than 0: earlier */
 /* called by the audio output thread */
 void  player_audio_pull(float *stereo, int frames);
 int   audio_out_start(void);
@@ -221,6 +224,7 @@ void  ui_noclip(void);
 void  ui_offset(int x, int y);
 void  ui_alpha(float a);                     /* everything drawn after this fades in: 0..1 */
 uint32_t ui_mix(uint32_t from, uint32_t to, float t);
+void  ui_logo(int x, int y, int size);       /* size: its height */
 void  ui_spinner(int cx, int cy, int r, uint32_t c, float phase);
 /* controller buttons, usable inside any text */
 #define I_CROSS  "\xEE\x80\x80"
@@ -234,15 +238,25 @@ void  ui_spinner(int cx, int cy, int r, uint32_t c, float phase);
 #define I_SELECT "\xEE\x80\x88"
 #define I_UPDOWN "\xEE\x80\x89"
 #define I_LEFTRIGHT "\xEE\x80\x8A"
-#define C_BG      0x07080C
-#define C_SURFACE 0x0D0F16
-#define C_PANEL   0x171A24
-#define C_LINE    0x2A2F3D
-#define C_TEXT    0xE8EAF0
-#define C_DIM     0xA8AEC0
-#define C_ACCENT  0x7C93FF
-#define C_ACCDIM  0x4B5DB8
-#define C_ERROR   0xFF6B6B
+/* and symbols in the colour of the text */
+#define I_SHAPE  "\xEE\x80\x8B"
+#define I_WIDTH  "\xEE\x80\x8C"
+#define I_HEIGHT "\xEE\x80\x8D"
+#define I_SOUND  "\xEE\x80\x8E"
+/* the colours, which depend on the theme and the accent */
+enum { P_BG, P_SURFACE, P_PANEL, P_LINE, P_TEXT, P_DIM, P_ACCENT, P_ACCDIM, P_ACCTEXT, P_ERROR, NPAL };
+extern uint32_t ui_pal[NPAL];
+#define C_BG      ui_pal[P_BG]
+#define C_SURFACE ui_pal[P_SURFACE]
+#define C_PANEL   ui_pal[P_PANEL]
+#define C_LINE    ui_pal[P_LINE]
+#define C_TEXT    ui_pal[P_TEXT]
+#define C_DIM     ui_pal[P_DIM]
+#define C_ACCENT  ui_pal[P_ACCENT]
+#define C_ACCDIM  ui_pal[P_ACCDIM]
+#define C_ACCTEXT ui_pal[P_ACCTEXT]          /* for writing on the background */
+#define C_ERROR   ui_pal[P_ERROR]
+#define C_ONACC   0x07080C                   /* for writing on the accent: dark in both themes */
 
 /* ---- app.c ---- */
 enum { K_UP=1, K_DOWN=2, K_LEFT=4, K_RIGHT=8, K_OK=16, K_BACK=32, K_SQUARE=64, K_TRI=128,
@@ -255,6 +269,20 @@ int   app_draw(uint32_t *pix);
  * strip that starts at line y0, moved down by dy (it slides in and out without being redrawn). */
 int   app_overlay(int *y0, int *dy);
 void  app_shutdown(void);
+/* Everything can be made smaller, in percent of the screen, for televisions that hide the edges. */
+void  app_screen_size(int *w, int *h);
+extern int app_size_usual;                   /* what this screen needs if the user chose nothing; set before app_init */
+extern float app_shape_usual;                /* width : height of the television, as far as the platform knows */
+float app_shape(void);                       /* the same, unless the user knows better */
+/* The label at the top while watching: how much of it is on the screen, in lines of the canvas, where it is
+ * drawn from line 0 on. It slides in and out at the upper edge. */
+#define TOAST_X 320
+#define TOAST_W 640
+#define TOAST_H 96
+int   app_toast(void);
+/* Where a picture goes in an area of sw x sh that has this shape, and which part of it can be seen. */
+typedef struct { int x, y, w, h, fx, fy, fw, fh; } Place;       /* on the screen, and in the picture */
+void  app_place(const Frame *f, int sw, int sh, float shape, Place *p);
 /* text entry, provided by the platform: asks for a string and later calls app_text_done */
 void  plat_text_begin(const char *title, const char *initial, int password);
 void  app_text_done(const char *text);       /* NULL = cancelled */

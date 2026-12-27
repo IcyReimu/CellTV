@@ -18,8 +18,17 @@ void mutex_unlock(Mutex *m) { pthread_mutex_unlock(&m->m); }
 static void *tr(void *a) { Thread *t = a; t->fn(t->a); return 0; }
 Thread *thread_start(void (*fn)(void *), void *a, int p, const char *n) { Thread *t = malloc(sizeof *t); t->fn = fn; t->a = a; pthread_create(&t->t, 0, tr, t); return t; }
 void thread_join(Thread *t) { pthread_join(t->t, 0); free(t); }
-int64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000LL + t.tv_nsec / 1000; }
+static volatile int64_t held, behind;        /* the clock can be stopped to take every single picture of a movement */
+int64_t now_us(void) { struct timespec t; if (held) return held; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000LL + t.tv_nsec / 1000 - behind; }
 void sleep_us(int u) { usleep(u); }
+/* CLOCK=HH:MM starts the day there, SPEED=n lets n seconds pass in one, US=1 is the American way to write it */
+int64_t plat_local_time(int *h12, int *mdy)
+{
+    static time_t t0; static int64_t from; const char *c = getenv("CLOCK"); int h, m; time_t t = time(NULL);
+    *h12 = *mdy = getenv("US") != NULL;
+    if (!t0) { t0 = t; from = t + localtime(&t)->tm_gmtoff; if (c && sscanf(c, "%d:%d", &h, &m) == 2) from = 1798329600LL + h * 3600 + m * 60; }
+    return from + (t - t0) * (getenv("SPEED") ? atoi(getenv("SPEED")) : 1);
+}
 int plat_random(unsigned char *b, size_t n) { FILE *f = fopen("/dev/urandom", "rb"); int r = fread(b, 1, n, f) != n; fclose(f); return r; }
 void plat_log(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); }
 void plat_memory(int *u, int *h) { *u = *h = 0; }
@@ -63,8 +72,9 @@ static void shot(const char *n)
 {
     int x, y, y0 = 0, y1 = UI_H, dy = 0, o = app_overlay(&y0, &dy);
     memset(out, 0, sizeof out);
-    if (cur && o != 2) { int w = UI_W, h = UI_W / cur->dar; if (h > UI_H) { h = UI_H; w = UI_H * cur->dar; } for (y = 0; y < h; y++) for (x = 0; x < w; x++) out[(y + (UI_H - h) / 2) * UI_W + x + (UI_W - w) / 2] = cur->pix[(y * cur->h / h) * (cur->stride / 4) + x * cur->w / w]; }
+    if (cur && o != 2) { Place p; int half = cur->interlaced && cur->h > 400; app_place(cur, UI_W, UI_H, app_shape(), &p); for (y = 0; y < p.h; y++) for (x = 0; x < p.w; x++) out[(y + p.y) * UI_W + x + p.x] = cur->pix[((y * p.fh / p.h + p.fy) << half) * (cur->stride / 4) + x * p.fw / p.w + p.fx]; }
     if (o == 2) memcpy(out, canvas, sizeof out); else if (o == 1) memcpy(out + (y0 + dy) * UI_W, canvas + y0 * UI_W, (y1 - y0 - dy) * UI_W * 4);
+    if (o != 2) { int n = app_toast(); for (y = 0; y < n; y++) memcpy(out + y * UI_W + TOAST_X, canvas + (y + TOAST_H - n) * UI_W + TOAST_X, TOAST_W * 4); }
     for (x = 0; x < UI_W * UI_H; x++) { rgb[x * 3] = out[x] >> 16; rgb[x * 3 + 1] = out[x] >> 8; rgb[x * 3 + 2] = out[x]; }
     stbi_write_png(n, UI_W, UI_H, 3, rgb, UI_W * 3); printf("  shot %s\n", n);
 }
@@ -82,8 +92,17 @@ static void damage(const char *name)
     }
     free(d); free(s); printf("  %s: %d of 5000 damaged copies still gave a picture\n", name, good);
 }
+static int drawn;
 static void run(double s)
-{ int64_t e = now_us() + (int64_t)(s * 1e6); while (now_us() < e) { cur = player_frame(); app_draw(canvas); if (text_pending) { text_pending = 0; app_text_done(ia < na ? answers[ia++] : NULL); } usleep(16000); } }
+{ int64_t e = now_us() + (int64_t)(s * 1e6); while (now_us() < e) { Place p; cur = player_frame(); drawn += app_draw(canvas); if (cur) app_place(cur, UI_W, UI_H, app_shape(), &p); if (text_pending) { text_pending = 0; app_text_done(ia < na ? answers[ia++] : NULL); } usleep(16000); } }
+/* film:NAME:N:BUTTON presses a button and saves the next N pictures of 1/60 s as NAME00.png and so on */
+static void film(const char *arg, unsigned button)
+{
+    char name[200], file[220]; int i, n = 0; int64_t real; sscanf(arg, "%199[^:]:%d", name, &n);
+    real = now_us(); held = real; if (button) app_input(button);
+    for (i = 0; i < n; i++) { cur = player_frame(); app_draw(canvas); snprintf(file, sizeof file, "%s%02d.png", name, i); shot(file); held += 16667; }
+    real = held; held = 0; behind += now_us() - real;
+}
 int main(int c, char **v)
 {
     int i; static const struct { char k; unsigned b; } km[] = { {'u',K_UP},{'d',K_DOWN},{'l',K_LEFT},{'r',K_RIGHT},{'x',K_OK},{'o',K_BACK},{'s',K_SQUARE},{'e',K_SELECT},{'1',K_L1},{'2',K_R1},{'3',K_L2},{'4',K_R2},{'t',K_TRI} };
@@ -93,6 +112,8 @@ int main(int c, char **v)
         if (!strncmp(v[i], "text:", 5)) answers[na++] = v[i] + 5;
         else if (!strncmp(v[i], "wait:", 5)) run(atof(v[i] + 5));
         else if (!strncmp(v[i], "shot:", 5)) { run(.05); shot(v[i] + 5); }
+        else if (!strncmp(v[i], "film:", 5)) { unsigned b = 0; size_t j; for (j = 0; j < sizeof km / sizeof *km; j++) if (km[j].k == v[i][strlen(v[i]) - 1]) b = km[j].b; film(v[i] + 5, b); }
+        else if (!strcmp(v[i], "idle")) { run(1); drawn = 0; run(2); printf("  idle: %d pictures drawn in 2 s\n", drawn); }
         else if (!strncmp(v[i], "damage:", 7)) damage(v[i] + 7);
         else if (!strcmp(v[i], "info")) { PlayerInfo p; player_info(&p); printf("  state %d pos %.2f/%.2f shown %d skipped %d fps %.1f [%s] [%s] vq %dk aq %dms loud %.1f msg '%s'\n", p.state, p.pos / 1e6, p.dur / 1e6, p.shown, p.dropped, p.fps, p.video, p.audio, p.vq, p.aq, energy, p.msg); energy = 0; }
         else { const char *k; size_t j; for (k = v[i]; *k; k++) for (j = 0; j < sizeof km / sizeof *km; j++) if (km[j].k == *k) { app_input(km[j].b); run(.04); } }

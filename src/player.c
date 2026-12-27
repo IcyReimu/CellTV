@@ -51,6 +51,7 @@ static struct {
     int playing, paused, aserial;
     /* clock without sound */
     int64_t wpts, wtime;
+    int64_t delay;                        /* of the sound against the pictures */
     /* pictures */
     Frame f[NFRAMES]; Frame *cur, *prev;
     int64_t last_shown; int shown, dropped; int64_t fps_t; int fps_n; float fps;
@@ -173,60 +174,59 @@ void player_audio_pull(float *o, int n)
     if (k < n) memset(o + k * 2, 0, (n - k) * 8);
 }
 
-static float sample(const AVFrame *f, int ch, int i)
+/* Adds one channel to a stereo mix. */
+static void mix_channel(float *o, const AVFrame *f, int ch, float l, float r)
 {
-    int c = f->channels;
-    switch (f->format) {
-    case AV_SAMPLE_FMT_FLTP: return ((float *)f->extended_data[ch])[i];
-    case AV_SAMPLE_FMT_FLT:  return ((float *)f->data[0])[i * c + ch];
-    case AV_SAMPLE_FMT_S16P: return ((int16_t *)f->extended_data[ch])[i] * (1.f / 32768);
-    case AV_SAMPLE_FMT_S16:  return ((int16_t *)f->data[0])[i * c + ch] * (1.f / 32768);
-    case AV_SAMPLE_FMT_S32P: return ((int32_t *)f->extended_data[ch])[i] * (1.f / 2147483648.f);
-    case AV_SAMPLE_FMT_S32:  return ((int32_t *)f->data[0])[i * c + ch] * (1.f / 2147483648.f);
+    int planar = av_sample_fmt_is_planar(f->format), step = planar ? 1 : f->channels, i, n = f->nb_samples;
+    const uint8_t *d = planar ? f->extended_data[ch] : f->data[0] + ch * av_get_bytes_per_sample(f->format);
+#define ADD(type, full) { const type *s = (const type *)d; l *= full; r *= full; for (i = 0; i < n; i++, s += step) { o[i * 2] += *s * l; o[i * 2 + 1] += *s * r; } }
+    switch (av_get_packed_sample_fmt(f->format)) {
+    case AV_SAMPLE_FMT_FLT: ADD(float, 1.f) break;
+    case AV_SAMPLE_FMT_S16: ADD(int16_t, 1.f / 32768) break;
+    case AV_SAMPLE_FMT_S32: ADD(int32_t, 1.f / 2147483648.f) break;
+    default: break;
     }
-    return 0;
 }
 
-typedef struct { float l, r; double pos; float *out; int cap; } Resamp;
+typedef struct { float l, r; double pos; float *mix, *out; int mixcap, cap; } Resamp;
+static float within(float v) { return v > 1 ? 1 : v < -1 ? -1 : v; }
 
 /* Any layout to stereo at 48 kHz, linear interpolation. Returns frames in r->out. */
 static int convert(Resamp *r, const AVFrame *f)
 {
-    int c = f->channels, i, n = 0, need = (int)((int64_t)f->nb_samples * RATE / f->sample_rate) + 8, ch;
-    float gl[8] = {0}, gr[8] = {0}, sum = 0;
-    double step = (double)f->sample_rate / RATE;
+    int c = f->channels, i, n = 0, ns = f->nb_samples, need = (int)((int64_t)ns * RATE / f->sample_rate) + 8, ch;
+    float gl[8] = {0}, gr[8] = {0}, sum = 0, *m;
     uint64_t lay = f->channel_layout && av_get_channel_layout_nb_channels(f->channel_layout) == c ? f->channel_layout : av_get_default_channel_layout(c);
-    float pl = r->l, pr = r->r;
     if (c > 8) c = 8;
-    if (need > r->cap) { free(r->out); r->out = malloc(need * 8); r->cap = r->out ? need : 0; if (!r->out) return 0; }
+    if (need > r->cap) { free(r->out); r->out = malloc(need * 8); r->cap = r->out ? need : 0; }
+    if (ns > r->mixcap) { free(r->mix); r->mix = malloc(ns * 8); r->mixcap = r->mix ? ns : 0; }
+    if (!r->out || !r->mix) return 0;
     if (c == 1) gl[0] = gr[0] = 1;
     else for (ch = 0; ch < c; ch++) {
         uint64_t b = av_channel_layout_extract_channel(lay, ch);
         if (b == AV_CH_FRONT_LEFT) gl[ch] = 1;
         else if (b == AV_CH_FRONT_RIGHT) gr[ch] = 1;
         else if (b == AV_CH_FRONT_CENTER || b == AV_CH_BACK_CENTER) gl[ch] = gr[ch] = .707f;
-        else if (b == AV_CH_LOW_FREQUENCY) ;
         else if (b & (AV_CH_SIDE_LEFT | AV_CH_BACK_LEFT)) gl[ch] = .707f;
-        else if (b & (AV_CH_SIDE_RIGHT | AV_CH_BACK_RIGHT)) gr[ch] = .707f;
+        else if (b & (AV_CH_SIDE_RIGHT | AV_CH_BACK_RIGHT)) gr[ch] = .707f;       /* the deep effects channel is left out */
     }
     for (ch = 0; ch < c; ch++) sum += gl[ch];
-    if (sum > 1) { sum = 1 / sqrtf(sum); for (ch = 0; ch < c; ch++) { gl[ch] *= sum; gr[ch] *= sum; } }
-    for (i = 0; i < f->nb_samples; i++) {
-        float L = 0, R = 0;
-        for (ch = 0; ch < c; ch++) {
-            float s;
-            if (gl[ch] == 0 && gr[ch] == 0) continue;
-            s = sample(f, ch, i); L += s * gl[ch]; R += s * gr[ch];
-        }
-        while (r->pos < 1 && n < r->cap) {
-            float t = r->pos, a = pl + (L - pl) * t, b = pr + (R - pr) * t;
-            r->out[n * 2] = a > 1 ? 1 : a < -1 ? -1 : a;
-            r->out[n * 2 + 1] = b > 1 ? 1 : b < -1 ? -1 : b;
-            n++; r->pos += step;
-        }
-        r->pos -= 1; pl = L; pr = R;
+    sum = sum > 1 ? 1 / sqrtf(sum) : 1;
+    m = r->mix; memset(m, 0, ns * 8);
+    for (ch = 0; ch < c; ch++) if (gl[ch] || gr[ch]) mix_channel(m, f, ch, gl[ch] * sum, gr[ch] * sum);
+    if (f->sample_rate == RATE && r->pos == 0) {                /* nearly always: nothing to interpolate */
+        for (i = 0; i < ns; i++) { r->out[i * 2] = within(r->l); r->out[i * 2 + 1] = within(r->r); r->l = m[i * 2]; r->r = m[i * 2 + 1]; }
+        return ns;
     }
-    r->l = pl; r->r = pr;
+    for (i = 0; i < ns; i++) {
+        float L = m[i * 2], R = m[i * 2 + 1];
+        while (r->pos < 1 && n < r->cap) {
+            float t = r->pos;
+            r->out[n * 2] = within(r->l + (L - r->l) * t); r->out[n * 2 + 1] = within(r->r + (R - r->r) * t);
+            n++; r->pos += (double)f->sample_rate / RATE;
+        }
+        r->pos -= 1; r->l = L; r->r = R;
+    }
     return n;
 }
 
@@ -246,7 +246,7 @@ static void audio_thread(void *arg)
             if (serial == P.serial) { P.rd = P.fill = 0; P.aserial = serial; }
             mutex_unlock(P.m);
         }
-        if (k->pts != NOPTS) k->p->pts = k->pts; else k->p->pts = NOPTS;
+        k->p->pts = k->pts;
         r = avcodec_send_packet(P.actx, k->p);
         pkt_free(k);
         if (r < 0 && r != AVERROR(EAGAIN)) continue;
@@ -262,7 +262,7 @@ static void audio_thread(void *arg)
             ring_write(rs.out, n, next, serial);
         }
     }
-    av_frame_free(&f); free(rs.out);
+    av_frame_free(&f); free(rs.out); free(rs.mix);
 }
 
 /* ---- pictures ---- */
@@ -281,7 +281,7 @@ static void frame_put(void *ctx, Frame *f, int ok)
     if (!ok) { f->state = 0; mutex_unlock(P.m); return; }
     if (f->pts == VD_NOPTS) f->pts = last + 40000;
     last = f->pts;
-    f->state = ok && f->serial == P.serial ? 2 : 0;
+    f->state = f->serial == P.serial ? 2 : 0;
     mutex_unlock(P.m);
 }
 
@@ -387,11 +387,11 @@ static void video_thread(void *arg)
     av_packet_free(&o);
 }
 
-/* with the lock held */
+/* The time that the pictures have to show. With the lock held. */
 static int64_t clock_now(void)
 {
     if (P.has_a && !(P.adone && P.fill == 0))
-        return P.endpts - (int64_t)P.fill * 1000000 / RATE - audio_out_latency_us;
+        return P.endpts - (int64_t)P.fill * 1000000 / RATE - audio_out_latency_us + P.delay;
     return P.paused || !P.playing ? P.wpts : P.wpts + now_us() - P.wtime;
 }
 
@@ -413,17 +413,23 @@ static void show(Frame *f)
     if (++P.fps_n >= 50) { P.fps = P.fps_n * 1e6f / (t - P.fps_t + 1); P.fps_n = 0; P.fps_t = t; }
 }
 
+/* how much is loaded and not yet played */
+static int64_t loaded(void)
+{
+    if (P.has_a) return (int64_t)P.fill * 1000000 / RATE + (P.a.count && P.a.last > P.endpts ? P.a.last - P.endpts : 0);
+    return P.v.head && P.v.head->pts != NOPTS && P.v.last > P.v.head->pts ? P.v.last - P.v.head->pts : 0;
+}
+
 /* Decides when enough is loaded to start or go on after running dry. */
 static void check_start(int nframes)
 {
-    int64_t ahead, want = P.live ? 1200000 : 400000;
+    /* if the sound comes later, the pictures use up what is loaded that much earlier */
+    int64_t want = (P.live ? 1200000 : 400000) + (P.has_a && P.has_v && P.delay > 0 ? P.delay : 0);
     int full = P.a.bytes + P.v.bytes > QMAX * 9 / 10 || P.eof;
     if (P.playing || P.paused || (P.state != PL_BUFFERING && P.state != PL_PLAYING)) return;
     if (P.has_a && (P.aserial != P.serial || (P.fill < RATE / 5 && !P.adone))) return;
     if (P.has_v && !nframes && !P.vdone && !P.cur) return;
-    if (P.has_a) ahead = (int64_t)P.fill * 1000000 / RATE + (P.a.count && P.a.last > P.endpts ? P.a.last - P.endpts : 0);
-    else ahead = P.v.head && P.v.head->pts != NOPTS && P.v.last > P.v.head->pts ? P.v.last - P.v.head->pts : 0;
-    if (ahead < want && !full) return;
+    if (loaded() < want && !full) return;
     P.playing = 1; P.state = PL_PLAYING;
     P.wtime = now_us();
 }
@@ -898,5 +904,14 @@ void player_info(PlayerInfo *i)
     memcpy(i->audio, P.ainfo, sizeof i->audio);
     i->dropped = P.dropped; i->shown = P.shown; i->fps = P.fps;
     i->vq = P.v.bytes / 1024; i->aq = P.fill * 1000 / RATE;
+    mutex_unlock(P.m);
+}
+
+void player_delay(int ms)
+{
+    mutex_lock(P.m);
+    P.delay = ms * 1000LL;
+    /* not enough loaded for this: wait a moment now, instead of showing every picture too late from now on */
+    if (P.active && P.playing && P.has_a && P.has_v && !P.eof && P.delay > 0 && loaded() < P.delay + 200000) P.playing = 0;
     mutex_unlock(P.m);
 }

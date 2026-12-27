@@ -90,13 +90,13 @@ static void round_off(uint32_t *out)
     }
 }
 
-void blank_icon(uint32_t *out)
+void blank_icon(uint32_t *out, int light)
 {
     int x, y;
     for (y = 0; y < ICON_H; y++) for (x = 0; x < ICON_W; x++) {
         /* a small television */
         int set = x >= 20 && x < 40 && y >= 8 && y < 22 && !(x >= 22 && x < 38 && y >= 10 && y < 20), foot = x >= 25 && x < 35 && (y == 24 || y == 25);
-        out[y * ICON_W + x] = 0xFF000000 | (set || foot ? 0x3A4154 : DARK_TILE);
+        out[y * ICON_W + x] = 0xFF000000 | (set || foot ? light ? 0xB4BBCC : 0x3A4154 : light ? 0xE1E6F2 : DARK_TILE);
     }
     round_off(out);
 }

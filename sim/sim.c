@@ -93,6 +93,7 @@ static u64 lv2(u64 n, u64 *a)
     case 133: q[a[0]].n = 0; return 0;
     case 141: usleep(a[0]); return 0;
     case 142: sleep(a[0]); return 0;
+    case 144: W32(a[0], getenv("ZONE") ? atoi(getenv("ZONE")) : 60); W32(a[1], 0); return 0;      /* time zone in minutes */
     case 145: { struct timespec x; clock_gettime(CLOCK_REALTIME, &x); *(u64 *)P(a[0]) = x.tv_sec; *(u64 *)P(a[1]) = x.tv_nsec; return 0; }
     case 146: W32(a[0], 0); W32(a[1], 0); return 0;
     case 147: { static u64 hz; if (!hz) { u64 a_, b_, t1 = usec(), t2; asm volatile("mftb %0" : "=r"(a_)); usleep(100000); asm volatile("mftb %0" : "=r"(b_)); t2 = usec(); hz = (b_ - a_) * 1000000 / (t2 - t1); say("timebase %lu Hz", hz); } return hz; }
@@ -175,7 +176,7 @@ static u64 lastflip; static pthread_mutex_t fm = PTHREAD_MUTEX_INITIALIZER;
 static u8 *film; static volatile int filmn = -1; static u64 filmt[12];
 static void film_add(u32 i) { u32 x, y, *s = P(local + dispoff[i]); u8 *o = film + filmn * (dispw / 2) * (disph / 2) * 3; for (y = 0; y + 1 < disph; y += 2) for (x = 0; x + 1 < dispw; x += 2) { u32 v = s[y * dispw + x]; *o++ = v >> 16; *o++ = v >> 8; *o++ = v; } filmt[filmn++] = usec(); }
 static u64 i_gcmSetFlip(u64 c, u64 i) { pthread_mutex_lock(&fm); pthread_mutex_unlock(&fm); flips++; W32(ctl, R32(ctxp + 8) - iob); while (R32(ctl + 4) != R32(ctl)) usleep(50); while (usec() - lastflip < 16600) usleep(300); lastflip = usec(); front = i; if (film && filmn >= 0 && filmn < 12) film_add(i); return 0; }
-static u64 i_videoGetState(u64 a, u64 b, u64 s) { u8 *p = P(s); memset(p, 0, 16); p[8] = 2; p[9] = 2; p[11] = 2; return 0; }
+static u64 i_videoGetState(u64 a, u64 b, u64 s) { u8 *p = P(s); memset(p, 0, 16); p[8] = 2; p[9] = 2; p[11] = getenv("TV43") ? 1 : 2; return 0; }
 static u64 i_videoGetResolution(u64 i, u64 r) { u16 *p = P(r); p[0] = dispw; p[1] = disph; return 0; }
 static void shot(const char *n) { static u8 b[1920 * 1080 * 3]; u32 i, *s; pthread_mutex_lock(&fm); usleep(150000); s = P(local + dispoff[front]); for (i = 0; i < dispw * disph; i++) { b[i * 3] = s[i] >> 16; b[i * 3 + 1] = s[i] >> 8; b[i * 3 + 2] = s[i]; } pthread_mutex_unlock(&fm); stbi_write_png(n, dispw, disph, 3, b, dispw * 3); say("picture %s (%u screens shown)", n, flips); }
 
@@ -235,7 +236,8 @@ static u64 i_netGetHostByName(u64 n) { static __thread u64 hostm; struct in_addr
 
 typedef u64 (*Fn)();
 #define I(n) { #n, (Fn)i_##n }
-static struct { const char *n; Fn f; } impl[] = { I(sysLwMutexCreate), I(sysLwMutexDestroy), I(sysLwMutexLock), I(sysLwMutexTryLock), I(sysLwMutexUnlock), I(sysMMapperAllocateMemory), I(sysMMapperUnmapMemory), I(sysMMapperFreeMemory), I(sysThreadCreateEx), I(sysThreadExit), I(sysProcessExit), I(sysThreadGetId), I(gcmInitBodyEx), I(gcmGetControlRegister), I(gcmGetLabelAddress), I(gcmGetConfiguration), I(gcmMapMainMemory), I(gcmAddressToOffset), I(gcmSetDisplayBuffer), I(gcmSetFlip), I(videoGetState), I(videoGetResolution),
+static u64 i_sysUtilGetSystemParamInt(u64 id, u64 v) { W32(v, 1); return 0; }      /* 24 hours, day before month */
+static struct { const char *n; Fn f; } impl[] = { I(sysUtilGetSystemParamInt), I(sysLwMutexCreate), I(sysLwMutexDestroy), I(sysLwMutexLock), I(sysLwMutexTryLock), I(sysLwMutexUnlock), I(sysMMapperAllocateMemory), I(sysMMapperUnmapMemory), I(sysMMapperFreeMemory), I(sysThreadCreateEx), I(sysThreadExit), I(sysProcessExit), I(sysThreadGetId), I(gcmInitBodyEx), I(gcmGetControlRegister), I(gcmGetLabelAddress), I(gcmGetConfiguration), I(gcmMapMainMemory), I(gcmAddressToOffset), I(gcmSetDisplayBuffer), I(gcmSetFlip), I(videoGetState), I(videoGetResolution),
  I(audioPortOpen), I(audioGetPortConfig), I(audioCreateNotifyEventQueue), I(audioSetNotifyEventQueue), I(audioPortStart), I(sysUtilRegisterCallbackEx), I(sysUtilCheckCallback), I(ioPadGetInfo), I(ioPadGetData), I(oskLoadAsync), I(oskUnloadAsync), I(oskAbort), I(sysGetRandomNumber),
  I(netErrnoLoc), I(netHErrnoLoc), I(netSocket), I(netConnect), I(netSend), I(netRecv), I(netPoll), I(netClose), I(netShutdown), I(netSetSockOpt), I(netGetSockOpt), I(netGetHostByName), I(netFreethreadContext),
 #ifdef VDEC
@@ -275,6 +277,7 @@ static void *play(void *x)
 int main(int c, char **v)
 {
     int f = open(v[1], O_RDONLY), i; size_t sz = lseek(f, 0, SEEK_END); u8 *e = malloc(sz); Elf64_Ehdr *h = (void *)e; Elf64_Phdr *p; Elf64_Shdr *s; char *ss; u64 end[2] = { 0, 0 }; struct sigaction sa; pthread_t t; u64 b; Head *hd;
+    if (getenv("SCREEN")) sscanf(getenv("SCREEN"), "%ux%u", &dispw, &disph);      /* such as 720x576, with TV43=1 for a 4:3 television */
     pread(f, e, sz, 0); t0 = usec(); trace = getenv("TRACE") != NULL; setvbuf(stdout, 0, _IONBF, 0); signal(SIGPIPE, SIG_IGN);
     for (i = 2; i < c && nscr < 512; i++) script[nscr++] = v[i];
     p = P(e + h->e_phoff); map(0x10000, 0x800000); map(0x10000000, 0x800000);

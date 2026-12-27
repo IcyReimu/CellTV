@@ -46,5 +46,7 @@ forwarding addresses, with separate sound, as DASH, or not for this country.
 | `wait:2.5` | Waits this many seconds |
 | `text:abc` | What the on-screen keyboard will return; in the simulator, `done` then closes it |
 | `shot:a.png` | Saves the screen |
+| `film:a:20:x` | PC build only: presses a button (here Cross) and saves the next 20 pictures of 1/60 s, `a00.png` and so on |
+| `idle` | PC build only: waits and says how often the screen was drawn again; when nothing moves, that should be 0 |
 | `damage:a.png` | PC only: damages a picture in 5,000 ways and lets the icon reader try them all. Use it with `-fsanitize=address,undefined` |
 | `film:da.png` | Simulator only: presses a key (here `d`) and saves the next 12 screens |

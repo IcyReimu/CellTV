@@ -30,7 +30,7 @@ typedef struct {
     int64_t scale, dur, zero, first;   /* in units of 1/scale seconds; first: number of the first piece */
     long bandwidth; int height, kind, locked, based, set;
     const char *line, *list;           /* where <SegmentTimeline> or <SegmentList> begins */
-    int pattern, single;
+    int pattern;
 } Level;
 typedef struct { int64_t start, dur; Level *pick[2]; } Period;
 
@@ -295,7 +295,7 @@ static void consider(Dash *d, Period *p, const Level *l)
 static void read_doc(Dash *d)
 {
     Tag t = { d->doc }; Level *l = calloc(4, sizeof *l); Period *p = calloc(PERIODS, sizeof *p);
-    int lv = 0, np = 0, sets = 0, i, k; int64_t now = 0, published = 0;
+    int lv = 0, np = 0, sets = 0, i, k; int64_t now, published = 0;
     d->locked = d->video_other = 0;
     if (l && p) {
         l[0].scale = l[0].first = 1; l[0].kind = -1; snprintf(l[0].base, ADDR, "%s", d->url);

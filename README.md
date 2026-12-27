@@ -7,7 +7,8 @@ An IPTV player for the PlayStation 3 with custom firmware or HEN, based on
 
 | | |
 |---|---|
-| ![Watching a channel](docs/images/playing.png) | ![Settings](docs/images/settings.png) |
+| ![Watching a channel](docs/images/playing.png) | ![Settings, with an explanation of each entry](docs/images/settings.png) |
+| ![The channel list in light mode](docs/images/light.png) | ![Choosing the theme and the accent colour](docs/images/appearance.png) |
 
 CellTV contains no channels. You add your own provider or playlist; use only sources you are entitled to.
 
@@ -15,6 +16,12 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 
 - Xtream Codes logins (live TV, films, series, now/next) and M3U playlists
 - Favourites, resuming films, categories, lists of 30,000 channels and more
+- Aspect ratios for every mix of 4:3 and 16:9 channels and televisions, one press of L2 apart, and any width
+  and height you like
+- If the television cuts off the edges, **Screen size** in Settings makes everything smaller
+- Sound earlier or later by up to 3 seconds, remembered for each channel
+- Dark mode, light mode, or each at its time of day, and eight accent colours
+- Date and time in the menus and in the bar while you watch
 - Channel icons, if you switch them on in Settings. Only the ones on the screen and the next few pages are
   loaded, never while you watch, and they are kept on the hard drive (32 MB at most)
 - H.264 up to 1080p and MPEG-2 video; AAC, MP2, MP3, AC-3 and E-AC-3 sound, played in stereo
@@ -65,7 +72,8 @@ Your login is stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/US
 | Up / Down | Move | Change channel |
 | Left / Right | Switch column | Back 10 s, forward 30 s in a film |
 | L1 / R1 | Page | Change channel; 5 minutes in a film |
-| L2 / R2 | Switch section | |
+| L2 | | Next aspect ratio |
+| R2 | | Size of the picture, delay of the sound |
 | Select | | Technical details |
 
 ## Updates

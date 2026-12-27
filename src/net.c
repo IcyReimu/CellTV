@@ -503,7 +503,6 @@ void url_resolve(char *out, size_t osz, const char *base, const char *loc)
     tidy_path(out);
 }
 
-/* Reads the rest of a short answer nobody wants, so that the connection can be used again. */
 int64_t days_of(int y, int m, int d)
 {
     if (m < 1 || m > 12 || y < 1970 || y > 9999) return 0;
@@ -519,6 +518,7 @@ static int64_t parse_date(const char *s)
 }
 int64_t http_time(Http *h) { return h->date ? h->date + now_us() - h->dated : 0; }
 
+/* Reads the rest of a short answer nobody wants, so that the connection can be used again. */
 static void finish(Http *h)
 {
     char skip[2048]; int left = 65536, r;

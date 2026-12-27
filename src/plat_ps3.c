@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <stdarg.h>
 #include <malloc.h>
 #include <ppu-types.h>
@@ -54,6 +55,14 @@ void plat_log(const char *f, ...)
     mutex_unlock(g_loglock);
 }
 
+int64_t plat_local_time(int *h12, int *mdy)
+{
+    volatile s32 zone = 0, summer = 0; s32 v; int64_t t = time(NULL);
+    { lv2syscall2(144, (u64)(u32)(u64)&zone, (u64)(u32)(u64)&summer); if ((s32)p1) zone = summer = 0; }        /* in minutes */
+    *h12 = !sysUtilGetSystemParamInt(SYSUTIL_SYSTEMPARAM_ID_TIME_FORMAT, &v) && v == 0;
+    *mdy = !sysUtilGetSystemParamInt(SYSUTIL_SYSTEMPARAM_ID_DATE_FORMAT, &v) && v == 2;
+    return t > 0 ? t + (zone + summer) * 60 : 0;
+}
 void plat_memory(int *used, int *heap) { struct mallinfo m = mallinfo(); *used = (int)((unsigned)m.uordblks >> 10); *heap = (int)((unsigned)m.arena >> 10); }
 
 /* ---- threads ---- */
@@ -203,7 +212,7 @@ static void blit(u32 off, u32 pitch, int sx, int sy, int sw, int sh, int dx, int
     s.clipX = s.outX = dx; s.clipY = s.outY = dy; s.clipW = s.outW = w; s.clipH = s.outH = h;
     s.ratioX = rsxGetFixedSint32((float)sw / w); s.ratioY = rsxGetFixedSint32((float)sh / h);
     s.inX = 0; s.inY = 0; s.inW = sw & ~1; s.inH = sh & ~1;
-    s.pitch = pitch; s.offset = off + sy * pitch + sx * 4;
+    s.pitch = pitch; s.offset = off + sy * pitch + sx * 4;            /* sx: a multiple of 16 */
     d.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8; d.pitch = dpitch; d.offset = doff[fb];
     rsxSetTransferScaleMode(ctx, GCM_TRANSFER_MAIN_TO_LOCAL, GCM_TRANSFER_SURFACE);
     rsxSetTransferScaleSurface(ctx, &s, &d);
@@ -215,20 +224,31 @@ static void black(int x, int y, int w, int h) { blit(canvas_off[0], UI_W * 4, 0,
 
 static void present(Frame *f)
 {
-    int y0 = 0, dy = 0, o = app_overlay(&y0, &dy);
-    if (!f && o != 2) black(0, 0, dw, dh);
-    if (f && o != 2) {
-        int w = dw, h = dh, bx, by;
-        /* both shapes measured on the real screen, whose pixels are not always square */
-        if (f->dar > daspect) h = (int)(dh * daspect / f->dar + .5f); else w = (int)(dw * f->dar / daspect + .5f);
-        w &= ~3; h &= ~3; bx = (dw - w) / 2; by = (dh - h) / 2;
-        if (f->interlaced && f->h > 400) blit(f->gpu, f->stride * 2, 0, 0, f->w, f->h / 2, bx, by, w, h);  /* one field: no combing */
-        else blit(f->gpu, f->stride, 0, 0, f->w, f->h, bx, by, w, h);
-        black(0, 0, dw, by); black(0, by + h, dw, dh - by - h);
-        black(0, by, bx, h); black(bx + w, by, dw - bx - w, h);
+    enum { RIM = 16 };
+    int y0 = 0, dy = 0, o = app_overlay(&y0, &dy), x, y, w, h, r, b; u32 c = canvas_off[cv], cp = UI_W * 4;
+    /* the area that is used: all of the screen, or less if the television hides the edges */
+    app_screen_size(&w, &h);
+    w = (int)dw * w / 100 & ~3; h = (int)dh * h / 100 & ~3; x = ((int)dw - w) / 2 & ~1; y = ((int)dh - h) / 2 & ~1;
+    r = (int)dw - x - w; b = (int)dh - y - h;
+    if (o == 2) {
+        blit(c, cp, 0, 0, UI_W, UI_H, x, y, w, h);
+        /* the outermost pixels are stretched to the edge, so that the menu does not look cut out */
+        blit(c, cp, 0, 0, RIM, UI_H, 0, y, x, h); blit(c, cp, UI_W - RIM, 0, RIM, UI_H, x + w, y, r, h);
+        blit(c, cp, 0, 0, UI_W, 4, 0, 0, dw, y); blit(c, cp, 0, UI_H - 4, UI_W, 4, 0, y + h, dw, b);
+    } else {
+        Place p = { w / 2, h / 2, 0, 0 }; int n;
+        if (f) {
+            int half = f->interlaced && f->h > 400;                  /* one field: no combing */
+            app_place(f, w, h, app_shape() * w * dh / ((float)h * dw), &p);
+            blit(f->gpu, f->stride << half, p.fx, p.fy, p.fw, p.fh, x + p.x, y + p.y, p.w, p.h);
+        }
+        /* everything around it */
+        p.x += x; p.y += y;
+        black(0, 0, dw, p.y); black(0, p.y + p.h, dw, dh - p.y - p.h);
+        black(0, p.y, p.x, p.h); black(p.x + p.w, p.y, dw - p.x - p.w, p.h);
+        if (o == 1) { int a = (y0 + dy) * h / UI_H & ~1; blit(c, cp, 0, y0, UI_W, UI_H - y0 - dy, x, y + a, w, h - a); }
+        if ((n = app_toast()) > 1) blit(c, cp, TOAST_X, TOAST_H - n, TOAST_W, n, x + TOAST_X * w / UI_W, y, TOAST_W * w / UI_W, n * h / UI_H);
     }
-    if (o == 2) blit(canvas_off[cv], UI_W * 4, 0, 0, UI_W, UI_H, 0, 0, dw, dh);
-    else if (o == 1) { int a = (y0 + dy) * (int)dh / UI_H & ~1; blit(canvas_off[cv], UI_W * 4, 0, y0, UI_W, UI_H - y0 - dy, 0, a, dw, dh - a); }
 
     if (!first) while (gcmGetFlipStatus()) sysUsleep(200);
     gcmResetFlipStatus();
@@ -402,6 +422,9 @@ int main(void)
     /* after player_init: the sound thread runs at once and uses the player's lock */
     if (audio_out_start()) LOG("sound did not start");
     LOG("sound ready");
+    /* tube televisions hide a strip along every edge */
+    if (daspect < 1.5f || dh <= 576) app_size_usual = 90;
+    app_shape_usual = daspect;
     app_init();
     LOG("ready");
     while (!app_quit) {
