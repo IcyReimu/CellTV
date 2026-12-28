@@ -91,5 +91,7 @@ Your login is stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/US
 [Changes](CHANGELOG.md) · [Building](docs/BUILDING.md) · [Testing](docs/TESTING.md) ·
 [Contributing](CONTRIBUTING.md) · [Notices](NOTICE.md)
 
+*CellTV is vibe coded: an AI (Claude) wrote the code, and people tested it.*
+
 GNU General Public License, version 3 or later. No warranty. Not affiliated with OpenTV or Sony.
 Screenshots show invented channels.
