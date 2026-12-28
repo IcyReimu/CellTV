@@ -1,5 +1,24 @@
 # Changes
 
+## 0.5.0
+
+Save several playlists and providers and switch between them. Settings are sorted into pages.
+
+- Save up to 20 providers and playlists, each with a name, under **Settings > Playlists**. Switch to another one,
+  or rename, change and remove them. Adding one no longer replaces the one you have.
+- Every playlist has its own favourites, and remembers where you stopped films and the sound delay of its channels.
+- Settings has pages: Playlists, Appearance, Screen and Updates. Channel icons and animations are under
+  Appearance.
+- With more than one playlist, the name of the one in use is shown next to the title.
+- `celltv.txt` on a USB drive can hold several playlists. A playlist copied from a drive can be copied again
+  without losing its favourites.
+- Quiet sounds in the menus. Turn them off under **Settings > Appearance**. They never play while you watch.
+- The columns you have already chosen from are slightly greyed out, so it is clearer where you are.
+- Select opens Settings from anywhere in the menus.
+- Channel icons are on by default. If you already use CellTV, your setting stays as it is.
+- **TV shape** is now called **Aspect ratio**.
+- What you had in 0.4.0 stays, as your first playlist.
+
 ## 0.4.0
 
 Aspect ratios on L2, zoom, a screen size for TVs that cut off the edges, a sound delay, light mode, accent colours and a clock.

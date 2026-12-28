@@ -172,6 +172,7 @@ void player_audio_pull(float *o, int n)
     }
     mutex_unlock(P.m);
     if (k < n) memset(o + k * 2, 0, (n - k) * 8);
+    sounds_mix(o, n, k > 0);
 }
 
 /* Adds one channel to a stereo mix. */

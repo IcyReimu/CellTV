@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.4.0"
+#define APP_VERSION "0.5.0"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -109,8 +109,8 @@ typedef struct {
 void  cat_free(Catalog *c);
 unsigned text_hash(const char *s);
 
-typedef struct { int type; /* 0 none, 1 xtream, 2 m3u */ char url[1024], user[256], pass[256]; } Source;
 enum { SRC_NONE, SRC_XTREAM, SRC_M3U };
+typedef struct { int type, id; char url[1024], user[256], pass[256], name[96]; } Source;      /* id: from 1, stays the same */
 
 const char *item_id(const Item *it);         /* Xtream: number of the stream. Playlists: "" */
 void  item_address(const Source *s, int kind, const Item *it, char *out, size_t osz);
@@ -185,9 +185,15 @@ void  player_pause(int on);
 void  player_seek(int64_t to_us);
 void  player_delay(int ms);        /* how much later the sound comes; less than 0: earlier */
 /* called by the audio output thread */
-void  player_audio_pull(float *stereo, int frames);
+void  player_audio_pull(float *stereo, int frames);      /* with the sounds of the menu */
 int   audio_out_start(void);
 extern int audio_out_latency_us;
+
+/* ---- sounds.c: the menu ---- */
+enum { SND_MOVE, SND_ENTER, SND_BACK, SND_COUNT };
+void  sounds_init(void);
+void  sounds_play(int which);
+void  sounds_mix(float *stereo, int frames, int over);
 
 /* ---- vdec_*.c: hardware (PS3) or test decoder ---- */
 typedef struct VDec VDec;
@@ -284,7 +290,8 @@ int   app_toast(void);
 typedef struct { int x, y, w, h, fx, fy, fw, fh; } Place;       /* on the screen, and in the picture */
 void  app_place(const Frame *f, int sw, int sh, float shape, Place *p);
 /* text entry, provided by the platform: asks for a string and later calls app_text_done */
-void  plat_text_begin(const char *title, const char *initial, int password);
+enum { TEXT_ADDRESS, TEXT_PASSWORD, TEXT_NAME };
+void  plat_text_begin(const char *title, const char *initial, int kind);
 void  app_text_done(const char *text);       /* NULL = cancelled */
 void  app_say(const char *text);              /* short message at the bottom */
 extern int app_quit;

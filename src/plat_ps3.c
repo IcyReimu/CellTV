@@ -318,14 +318,14 @@ static void to8(const u16 *s, char *d, size_t n)
     }
     d[k] = 0;
 }
-void plat_text_begin(const char *title, const char *initial, int password)
+void plat_text_begin(const char *title, const char *initial, int kind)
 {
     oskParam p; oskInputFieldInfo f; s32 r;
     memset(&p, 0, sizeof p); memset(&f, 0, sizeof f); memset(K.out, 0, sizeof K.out);
     to16(title, K.title, 128); to16(initial && strlen(initial) <= OSK_MAX ? initial : "", K.init, OSK_MAX + 1);
-    f.message = K.title; f.startText = K.init; f.maxLength = password ? 255 : OSK_MAX;
-    p.allowedPanels = password ? OSK_PANEL_TYPE_PASSWORD : OSK_PANEL_TYPE_URL | OSK_PANEL_TYPE_ALPHABET;
-    p.firstViewPanel = password ? OSK_PANEL_TYPE_PASSWORD : OSK_PANEL_TYPE_URL;
+    f.message = K.title; f.startText = K.init; f.maxLength = kind == TEXT_NAME ? 30 : kind == TEXT_PASSWORD ? 255 : OSK_MAX;
+    p.allowedPanels = kind == TEXT_PASSWORD ? OSK_PANEL_TYPE_PASSWORD : OSK_PANEL_TYPE_URL | OSK_PANEL_TYPE_ALPHABET;
+    p.firstViewPanel = kind == TEXT_PASSWORD ? OSK_PANEL_TYPE_PASSWORD : kind == TEXT_NAME ? OSK_PANEL_TYPE_ALPHABET : OSK_PANEL_TYPE_URL;
     p.prohibitFlags = OSK_PROHIBIT_RETURN;
     memset(&K.ret, 0, sizeof K.ret);
     K.ret.res = OSK_OK; K.ret.len = OSK_MAX; K.ret.str = K.out;
@@ -419,7 +419,8 @@ int main(void)
     if (netInitialize() < 0) LOG("network did not start");
     if (net_init()) LOG("HTTPS did not start");
     if (player_init()) fatal_exit("player");
-    /* after player_init: the sound thread runs at once and uses the player's lock */
+    sounds_init();
+    /* after these two: the sound thread runs at once and uses their locks */
     if (audio_out_start()) LOG("sound did not start");
     LOG("sound ready");
     /* tube televisions hide a strip along every edge */

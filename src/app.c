@@ -18,13 +18,16 @@ static const char *tabname[NTABS] = { "Live TV", "Movies", "Series", "Favourites
 
 int app_quit;
 static int scr, dirty = 1, tab, col;              /* col: 0 tabs, 1 groups, 2 items */
-static Source src;
+#define MAXLISTS 20
+static Source lists[MAXLISTS]; static int nlists, cur;      /* the saved playlists, and which one is in use */
+static Source src;                                /* what is in use; differs from the saved one while another way in is tried */
 static Catalog cat[KIND_COUNT], eps;
-static int gsel[NTABS], isel[NTABS], epsel, setsel;
+static int gsel[NTABS], isel[NTABS], epsel;
 static int *view, nview, cview, view_tab = -1, view_group = -1, view_gen, gen;
 static char notice[320]; static int64_t notice_until;
 static char expiry[32];
-static int opt_anim = 1, opt_update = 1, opt_icons;     /* settings */
+static int opt_anim = 1, opt_sounds = 1, opt_update = 1, opt_icons = 1;     /* settings */
+static int changed;                            /* some are not saved yet: that waits until the page is left */
 /* size of the whole program in percent of the screen; 0: whatever this screen needs */
 int app_size_usual = 100;
 static int size_w, size_h, fitting;           /* fitting: the user is adjusting it */
@@ -40,7 +43,7 @@ static const char *const picname[NPIC] = { "Original", "Fill", "Stretch", "14:9"
 static const char *const picwhat[NPIC] = {
     "The whole picture in its own shape, with black bars if needed.",
     "Zoomed in until no black bars are left. Cuts off some edges.",
-    "Pulled to fill the screen. People can look too wide or tall.",
+    "Pulled to fill the screen. The picture can look too wide or tall.",
     "Zoomed in a little: smaller black bars, less cut off.",
     "Zoomed in a lot, to remove black bars inside the channel.",
     "Only wider, for old shows with black bars at the sides.",
@@ -103,38 +106,63 @@ void app_say(const char *s) { say(s); }
 
 static int percent(const char *s, int least, int most, int otherwise) { int v = atoi(s); return v >= least && v <= most ? v : otherwise; }
 static int minutes(const char *s, int otherwise) { int h, m; return sscanf(s, "%d:%d", &h, &m) == 2 && h >= 0 && h < 24 && m >= 0 && m < 60 ? h * 60 + m : otherwise; }
-static int read_config(const char *file, Source *s)
+static int one_of(const char *s, const char *const *name, int n, int otherwise) { int i; for (i = 0; i < n; i++) if (!strcasecmp(s, name[i])) return i; return otherwise; }
+
+/* Reads settings and up to MAXLISTS playlists. A key that the current playlist has already begins the next one.
+ * Returns the number of playlists; *use is the one that was in use. */
+static int read_config(const char *file, Source *list, int *use)
 {
-    FILE *f = fopen(file, "r"); char l[1200], *v; int loose = 0;
+    static const char *const part[] = { "id", "name", "type", "url", "username", "password" }; enum { NPART = sizeof part / sizeof *part };
+    FILE *f = fopen(file, "r"); char s[1200], *l, *v; int i, n = 0, k = 0, seen = 0, active = 0; Source *p;
     if (!f) return 0;
-    memset(s, 0, sizeof *s);
-    while (fgets(l, sizeof l, f)) {
+    while (fgets(s, sizeof s, f)) {
+        l = strncmp(s, "\xEF\xBB\xBF", 3) ? s : s + 3;          /* some editors put this at the start */
         l[strcspn(l, "\r\n")] = 0;
         v = strchr(l, '='); if (!v || l[0] == '#') continue;
         *v++ = 0;
-        if (!strcmp(l, "type")) s->type = !strcmp(v, "xtream") ? SRC_XTREAM : !strcmp(v, "m3u") ? SRC_M3U : SRC_NONE;
-        else if (!strcmp(l, "url")) snprintf(s->url, sizeof s->url, "%s", v);
-        else if (!strcmp(l, "username")) snprintf(s->user, sizeof s->user, "%s", v);
-        else if (!strcmp(l, "password")) snprintf(s->pass, sizeof s->pass, "%s", v);
-        else if (!strcmp(l, "allow_untrusted_https")) loose = atoi(v);
+        for (i = 0; i < NPART && strcmp(l, part[i]); i++) ;
+        if (i < NPART) {
+            if (!n || seen >> i & 1) {
+                if (n == MAXLISTS) { seen = -1; continue; }
+                memset(&list[n++], 0, sizeof *list); seen = 0;
+            }
+            seen |= 1 << i; p = &list[n - 1];
+            switch (i) {
+            case 0: p->id = atoi(v); break;
+            case 1: snprintf(p->name, sizeof p->name, "%s", v); break;
+            case 2: p->type = !strcmp(v, "xtream") ? SRC_XTREAM : !strcmp(v, "m3u") ? SRC_M3U : SRC_NONE; break;
+            case 3: snprintf(p->url, sizeof p->url, "%s", v); break;
+            case 4: snprintf(p->user, sizeof p->user, "%s", v); break;
+            case 5: snprintf(p->pass, sizeof p->pass, "%s", v); break;
+            }
+        }
+        else if (!strcmp(l, "active")) active = atoi(v);
+        else if (!strcmp(l, "allow_untrusted_https")) net_insecure = atoi(v) != 0;
         else if (!strcmp(l, "animations")) opt_anim = atoi(v) != 0;
+        else if (!strcmp(l, "menu_sounds")) opt_sounds = atoi(v) != 0;
         else if (!strcmp(l, "check_for_updates")) opt_update = atoi(v) != 0;
         else if (!strcmp(l, "channel_icons")) opt_icons = atoi(v) != 0;
-        else if (!strcmp(l, "theme")) { int i; for (i = 0; i < NTHEME; i++) if (!strcasecmp(v, themename[i])) theme = i; }
-        else if (!strcmp(l, "accent")) { int i; for (i = 0; i < NACCENT; i++) if (!strcasecmp(v, accents[i].name)) accent = i; }
+        else if (!strcmp(l, "theme")) theme = one_of(v, themename, NTHEME, theme);
+        else if (!strcmp(l, "accent")) { for (i = 0; i < NACCENT; i++) if (!strcasecmp(v, accents[i].name)) accent = i; }
         else if (!strcmp(l, "light_from")) light_from = minutes(v, light_from);
         else if (!strcmp(l, "dark_from")) dark_from = minutes(v, dark_from);
         else if (!strcmp(l, "screen_width")) size_w = percent(v, 70, 100, 0);
         else if (!strcmp(l, "screen_height")) size_h = percent(v, 70, 100, 0);
-        else if (!strcmp(l, "tv_shape")) { int i; for (i = 0; i < NTV; i++) if (!strcasecmp(v, tvname[i])) tv = i; }
+        else if (!strcmp(l, "tv_shape")) tv = one_of(v, tvname, NTV, tv);
+        else if (!strcmp(l, "picture")) pic = one_of(v, picname, NPIC, pic);
         else if (!strcmp(l, "picture_width")) pic_w = percent(v, 50, 200, 100);
         else if (!strcmp(l, "picture_height")) pic_h = percent(v, 50, 200, 100);
-        else if (!strcmp(l, "picture")) { int i; for (i = 0; i < NPIC; i++) if (!strcasecmp(v, picname[i])) pic = i; }
     }
     fclose(f);
-    if (!s->type && s->url[0]) s->type = s->user[0] ? SRC_XTREAM : SRC_M3U;
-    net_insecure = loose;
-    return s->type && s->url[0];
+    for (*use = i = 0; i < n; i++) {
+        p = &list[i];
+        if (!p->url[0]) continue;
+        if (!p->type) p->type = p->user[0] ? SRC_XTREAM : SRC_M3U;
+        if (active && p->id == active) *use = k;
+        if (k != i) list[k] = *p;
+        k++;
+    }
+    return k;
 }
 
 /* Writes to a temporary file first, so that a power cut cannot destroy the old one. */
@@ -150,10 +178,28 @@ static void save_close(FILE *f, const char *n)
 
 static void save_config(void)
 {
-    FILE *f = save_open("source.txt");
+    FILE *f = save_open("source.txt"); int i;
+    changed = 0;
     if (!f) { say("Could not save your settings."); return; }
-    fprintf(f, "type=%s\nurl=%s\nusername=%s\npassword=%s\nallow_untrusted_https=%d\nanimations=%d\ncheck_for_updates=%d\nchannel_icons=%d\ntheme=%s\naccent=%s\nlight_from=%02d:%02d\ndark_from=%02d:%02d\nscreen_width=%d\nscreen_height=%d\ntv_shape=%s\npicture=%s\npicture_width=%d\npicture_height=%d\n", src.type == SRC_XTREAM ? "xtream" : src.type == SRC_M3U ? "m3u" : "", src.url, src.user, src.pass, net_insecure, opt_anim, opt_update, opt_icons, themename[theme], accents[accent].name, light_from / 60, light_from % 60, dark_from / 60, dark_from % 60, size_w, size_h, tvname[tv], picname[pic], pic_w, pic_h);
+    fprintf(f, "allow_untrusted_https=%d\nanimations=%d\nmenu_sounds=%d\ncheck_for_updates=%d\nchannel_icons=%d\n", net_insecure, opt_anim, opt_sounds, opt_update, opt_icons);
+    fprintf(f, "theme=%s\naccent=%s\nlight_from=%02d:%02d\ndark_from=%02d:%02d\n", themename[theme], accents[accent].name, light_from / 60, light_from % 60, dark_from / 60, dark_from % 60);
+    fprintf(f, "screen_width=%d\nscreen_height=%d\ntv_shape=%s\npicture=%s\npicture_width=%d\npicture_height=%d\n", size_w, size_h, tvname[tv], picname[pic], pic_w, pic_h);
+    if (nlists) fprintf(f, "active=%d\n", lists[cur].id);
+    for (i = 0; i < nlists; i++) {
+        const Source *p = &lists[i];
+        fprintf(f, "\nid=%d\nname=%s\ntype=%s\nurl=%s\nusername=%s\npassword=%s\n", p->id, p->name, p->type == SRC_XTREAM ? "xtream" : "m3u", p->url, p->user, p->pass);
+    }
     save_close(f, "source.txt");
+}
+
+/* Favourites and notes belong to a playlist, as its channels have numbers of their own. The first one has
+ * the plain names, which older versions used. */
+static const char *own(const char *name, int id)
+{
+    static char b[40];
+    if (id <= 1) return name;
+    snprintf(b, sizeof b, "%.*s-%d.txt", (int)strlen(name) - 4, name, id);
+    return b;
 }
 
 static int notes_get(const Notes *l, const char *key) { int i; for (i = 0; i < l->n; i++) if (!strcmp(l->e[i].key, key)) return l->e[i].val; return 0; }
@@ -169,14 +215,15 @@ static void notes_put(Notes *l, const char *key, int val)
 }
 static void notes_save(const Notes *l)
 {
-    FILE *f = save_open(l->file); int i;
+    const char *n = own(l->file, src.id); FILE *f = save_open(n); int i;
     if (!f) { say("Could not save. Is the hard drive full?"); return; }
     for (i = l->n > 1000 ? l->n - 1000 : 0; i < l->n; i++) fprintf(f, "%d\t%s\n", l->e[i].val, l->e[i].key);
-    save_close(f, l->file);
+    save_close(f, n);
 }
 static void notes_load(Notes *l)
 {
-    FILE *f = fopen(path(l->file), "r"); char s[1200], *t;
+    FILE *f = fopen(path(own(l->file, src.id)), "r"); char s[1200], *t;
+    while (l->n) free(l->e[--l->n].key);
     if (!f) return;
     while (fgets(s, sizeof s, f)) { s[strcspn(s, "\r\n")] = 0; if ((t = strchr(s, '\t'))) notes_put(l, t + 1, atoi(s)); }
     fclose(f);
@@ -188,9 +235,12 @@ static void fav_add(const char *key)
     if (!p) return;
     fav = p; if ((fav[nfav] = strdup(key))) nfav++;
 }
-static void load_lists(void)
+/* what the user did with the playlist in use */
+static void load_own(void)
 {
-    FILE *f = fopen(path("favourites.txt"), "r"); char l[1200];
+    FILE *f = fopen(path(own("favourites.txt", src.id)), "r"); char l[1200];
+    while (nfav) free(fav[--nfav]);
+    fav_gen++;
     if (f) { while (fgets(l, sizeof l, f)) { l[strcspn(l, "\r\n")] = 0; if (*l) fav_add(l); } fclose(f); }
     notes_load(&resume); notes_load(&delays);
 }
@@ -222,14 +272,14 @@ static int is_fav(int kind, const Item *it)
 
 static void toggle_fav(int kind, const Item *it)
 {
-    int i = is_fav(kind, it); FILE *f;
+    int i = is_fav(kind, it); const char *n; FILE *f;
     if (i) { free(fav[i - 1]); memmove(fav + i - 1, fav + i, (nfav - i) * sizeof *fav); nfav--; say("Removed from favourites."); }
     else { char k[600]; snprintf(k, sizeof k, "%s:%s", kinds[kind], keyof(it)); fav_add(k); say("Added to favourites."); }
     fav_gen++; gen++;
-    f = save_open("favourites.txt");
+    n = own("favourites.txt", src.id); f = save_open(n);
     if (!f) { say("Could not save your favourites."); return; }
     for (i = 0; i < nfav; i++) fprintf(f, "%s\n", fav[i]);
-    save_close(f, "favourites.txt");
+    save_close(f, n);
 }
 
 /* the key of what is playing */
@@ -296,17 +346,81 @@ static void open_tab_data(void)
     if (now_us() - tab_t0 > 300000 || go_in) job_start(JOB_LOAD, tab, NULL);
 }
 
-static void source_changed(void)
+enum { PG_SETUP, PG_ROOT, PG_LISTS, PG_MINE, PG_ONE, PG_ADD, PG_LOOK, PG_SCREEN, PG_UPDATES, NPAGE };
+static int page = PG_ROOT;                     /* of the settings */
+
+/* Begins again with what src says. show: go to its channels. */
+static void source_changed(int show)
 {
     int i;
     job_drop(); switched = 0;
-    for (i = 0; i < KIND_COUNT; i++) cat_free(&cat[i]);
+    for (i = 0; i < KIND_COUNT; i++) { cat_free(&cat[i]); loaderr[i][0] = 0; }
     cat_free(&eps); gen++;
-    for (i = 0; i < KIND_COUNT; i++) loaderr[i][0] = 0;
     icons_told = icons_failed = 0;
     memset(gsel, 0, sizeof gsel); memset(isel, 0, sizeof isel); expiry[0] = 0;
-    scr = SCR_BROWSE; tab = TAB_LIVE; col = 0; go_in = 1;
-    if (src.type == SRC_XTREAM) job_start(JOB_LOGIN, 0, NULL); else job_start(JOB_LOAD, 0, NULL);
+    go_in = show;
+    if (show) { scr = SCR_BROWSE; tab = TAB_LIVE; col = 0; page = PG_ROOT; }
+    if (src.type) job_start(src.type == SRC_XTREAM ? JOB_LOGIN : JOB_LOAD, 0, NULL);
+}
+
+/* ---- saved playlists ---- */
+static void use_list(int i, int show) { cur = i; src = lists[i]; load_own(); save_config(); source_changed(show); }
+
+static int free_id(void) { int id, i; for (id = 1; ; id++) { for (i = 0; i < nlists && lists[i].id != id; i++) ; if (i == nlists) return id; } }
+
+/* a file that was copied from a USB drive */
+static int from_usb(const Source *s) { return !strncmp(s->url, plat_data_dir, strlen(plat_data_dir)); }
+/* The server without the login that some addresses hold; "" for a file on the console. */
+static void server_name(const Source *s, char *o, size_t n)
+{
+    const char *a = strstr(s->url, "://"), *at; size_t k;
+    if (from_usb(s)) { o[0] = 0; return; }
+    a = a ? a + 3 : s->url; k = strcspn(a, "/?#");
+    while ((at = memchr(a, '@', k))) { k -= at + 1 - a; a = at + 1; }
+    snprintf(o, n, "%.*s", (int)k, a);
+}
+/* a name nobody has yet */
+static void suggest_name(Source *s)
+{
+    char b[80]; int i, k;
+    server_name(s, b, sizeof b); b[strcspn(b, ":")] = 0;
+    if (!b[0]) strcpy(b, "USB playlist");
+    for (k = 1; ; k++) {
+        if (k == 1) snprintf(s->name, sizeof s->name, "%s", b); else snprintf(s->name, sizeof s->name, "%s %d", b, k);
+        for (i = 0; i < nlists && (&lists[i] == s || strcasecmp(lists[i].name, s->name)); i++) ;
+        if (i == nlists) return;
+    }
+}
+
+static int list_full(void) { if (nlists < MAXLISTS) return 0; say("You have 20 playlists, which is the most. Remove one first."); return 1; }
+/* Returns its place, or -1. One that is there already only gets the new password and name. */
+static int add_list(const Source *s)
+{
+    int i; Source *p;
+    for (i = 0; i < nlists; i++) {
+        p = &lists[i];
+        if (p->type != s->type || strcmp(p->url, s->url) || strcmp(p->user, s->user)) continue;
+        strcpy(p->pass, s->pass); if (s->name[0]) strcpy(p->name, s->name);
+        return i;
+    }
+    if (list_full()) return -1;
+    i = free_id(); p = &lists[nlists]; *p = *s; p->id = i;
+    if (!p->name[0]) suggest_name(p);
+    return nlists++;
+}
+
+static void remove_list(int i)
+{
+    static const char *const file[] = { "favourites.txt", "resume.txt", "sound.txt" }; size_t k;
+    for (k = 0; k < sizeof file / sizeof *file; k++) remove(path(own(file[k], lists[i].id)));
+    if (from_usb(&lists[i])) remove(lists[i].url);
+    memmove(lists + i, lists + i + 1, (--nlists - i) * sizeof *lists);
+    if (i < cur) cur--;
+    else if (i == cur) {
+        if (nlists) { use_list(0, 0); return; }
+        cur = 0; memset(&src, 0, sizeof src); load_own(); source_changed(0); scr = SCR_SETUP; page = PG_SETUP;
+    }
+    save_config();
 }
 
 /* What could be done now, if nothing else is going on */
@@ -330,7 +444,7 @@ static void job_done(Job *j)
     if (j->type == JOB_LOGIN) {
         if (switched) {
             switched = 0;
-            if (j->ok) { save_config(); say("Your provider blocks playlist downloads, so CellTV logged in with the same details."); }
+            if (j->ok) { strcpy(src.name, lists[cur].name); lists[cur] = src; save_config(); say("Your provider blocks playlist downloads, so CellTV logged in with the same details."); }
             else { src = sw_from; snprintf(loaderr[0], sizeof loaderr[0], "%.130s The login in your link did not work either: %.150s", sw_err, j->err); return; }
         }
         if (j->ok) { snprintf(expiry, sizeof expiry, "%s", j->info); loaderr[0][0] = 0; job_start(JOB_LOAD, KIND_LIVE, NULL); }
@@ -343,7 +457,7 @@ static void job_done(Job *j)
             /* the download was refused, but the link holds a login: try that before giving up */
             LOG("playlist refused with error %d, trying the login in the link", j->status);
             snprintf(sw_err, sizeof sw_err, "Your provider blocks the playlist download (error %d).", j->status);
-            sw_from = src; src = x; switched = 1; job_start(JOB_LOGIN, 0, NULL);
+            sw_from = src; x.id = src.id; src = x; switched = 1; job_start(JOB_LOGIN, 0, NULL);
             return;
         }
         cat_free(c); *c = j->c; memset(&j->c, 0, sizeof j->c); gen++;
@@ -445,64 +559,6 @@ static void zap(int d)
 static void tune_close(void);
 static void stop_play(void) { tune_close(); resume_save(); player_stop(); icons_pause(0); scr = play_back; dirty = 1; }
 
-/* ---- settings / setup ---- */
-static int form;                                /* 1 xtream, 2 m3u */
-static int fstep; static Source draft;
-static void form_next(void)
-{
-    static const char *t[3] = { "Server address (example: http://server.com:8080)", "Username", "Password" };
-    if (form == 2) plat_text_begin("Playlist address (M3U)", draft.type == SRC_M3U && draft.url[0] ? draft.url : "http://", 0);
-    else plat_text_begin(t[fstep], fstep == 0 ? (draft.type == SRC_XTREAM && draft.url[0] ? draft.url : "http://") : fstep == 1 ? draft.user : draft.pass, fstep == 2);
-}
-void app_text_done(const char *s)
-{
-    char b[1024]; size_t n;
-    dirty = 1;
-    if (!s || !form) { form = 0; return; }
-    while (*s == ' ') s++;
-    snprintf(b, sizeof b, "%s", s); n = strlen(b); while (n && b[n - 1] == ' ') b[--n] = 0;
-    if (!b[0] || !strcmp(b, "http://")) { say("Nothing entered."); form = 0; return; }
-    if (form == 2) { memset(&draft, 0, sizeof draft); draft.type = SRC_M3U; snprintf(draft.url, sizeof draft.url, "%s", b); }
-    else {
-        if (fstep == 0) snprintf(draft.url, sizeof draft.url, "%s", b);
-        else if (fstep == 1) snprintf(draft.user, sizeof draft.user, "%.255s", b);
-        else snprintf(draft.pass, sizeof draft.pass, "%.255s", b);
-        if (++fstep < 3) { form_next(); return; }
-        draft.type = SRC_XTREAM;
-    }
-    form = 0; src = draft; save_config(); source_changed();
-}
-
-static void usb_import(void)
-{
-    int i; const char *d; char p[256]; Source s; FILE *f;
-    for (i = 0; (d = plat_usb_path(i)); i++) {
-        int loose = net_insecure;
-        snprintf(p, sizeof p, "%s/celltv.txt", d);
-        if (read_config(p, &s)) { src = s; save_config(); source_changed(); say("Settings loaded from the USB drive."); return; }
-        net_insecure = loose;
-        snprintf(p, sizeof p, "%s/playlist.m3u", d);
-        f = fopen(p, "rb");
-        if (f) {
-            FILE *o = save_open("playlist.m3u"); char *b = malloc(65536); size_t n; int bad = !o || !b;
-            while (!bad && (n = fread(b, 1, 65536, f)) > 0) bad = fwrite(b, 1, n, o) != n;
-            fclose(f); free(b);
-            if (o) save_close(o, "playlist.m3u");
-            if (bad) { say("Could not copy the playlist."); return; }
-            memset(&src, 0, sizeof src); src.type = SRC_M3U; snprintf(src.url, sizeof src.url, "%.900s", path("playlist.m3u"));
-            save_config(); source_changed(); say("Playlist copied from the USB drive."); return;
-        }
-    }
-    say("No celltv.txt or playlist.m3u found on a USB drive.");
-}
-
-enum { S_XTREAM, S_M3U, S_USB, S_FIT, S_TV, S_RELOAD, S_ICONS, S_LOOK, S_UPDATE, S_AUTO, S_CERT, NSET,
-       S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ANIM };            /* on the page Appearance */
-static int look, looksel;                      /* that page is open */
-static const int looklist[2][5] = { { S_THEME, S_ACCENT, S_ANIM }, { S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ANIM } };
-static int nset(void) { return look ? theme == TH_TIMED ? 5 : 3 : src.type ? NSET : S_TV + 1; }
-static int set_id(int row) { return look ? looklist[theme == TH_TIMED][row] : row; }
-
 /* ---- time, theme and accent ---- */
 static void time_text(char *o, size_t n, int min)
 {
@@ -531,103 +587,246 @@ static void clock_tick(void)
     clock_s = plat_local_time(&clock_12, &clock_mdy);
     if (clock_s / 60 != before / 60) { dirty = 1; look_update(0); }
 }
-static const char *setname(int i, char *right, size_t rsz)
+/* ---- typing in a playlist ---- */
+enum { F_NONE, F_XTREAM, F_M3U, F_RENAME };
+enum { ASK_URL, ASK_USER, ASK_PASS, ASK_LABEL };
+static int form, fstep, target; static Source draft;      /* target: the playlist that is changed, or -1 for a new one */
+static void form_next(void)
 {
-    static char b[80]; UpdateInfo u;
-    right[0] = 0;
-    switch (i) {
-    case S_XTREAM: return "Log in with Xtream Codes";
-    case S_M3U: return "Enter a playlist address (M3U)";
-    case S_USB: return "Import from a USB drive";
-    case S_FIT: { int w, h; app_screen_size(&w, &h); snprintf(right, rsz, w == h ? "%d%%" : "%d%% x %d%%", w, h); return "Screen size"; }
-    case S_TV: snprintf(right, rsz, tv ? "%s" : "Automatic (%s)", tvname[tv ? tv : app_shape_usual < 1.5f ? TV_4_3 : TV_16_9]); return "TV shape";
-    case S_RELOAD: return "Reload channels";
-    case S_ICONS: snprintf(right, rsz, "%s", opt_icons ? "On" : "Off"); return "Channel icons";
-    case S_LOOK: snprintf(right, rsz, "%s, %s", themename[theme], accents[accent].name); return "Appearance";
-    case S_THEME: snprintf(right, rsz, "%s", themename[theme]); return "Theme";
-    case S_LIGHT: time_text(right, rsz, light_from); return "Light mode starts";
-    case S_DARK: time_text(right, rsz, dark_from); return "Dark mode starts";
-    case S_ACCENT: snprintf(right, rsz, "%s", accents[accent].name); return "Accent colour";
-    case S_ANIM: snprintf(right, rsz, "%s", opt_anim ? "On" : "Off"); return "Animations";
-    case S_AUTO: snprintf(right, rsz, "%s", opt_update ? "On" : "Off"); return "Look for updates at start";
-    case S_CERT: snprintf(right, rsz, "%s", net_insecure ? "On" : "Off"); return "Allow untrusted HTTPS certificates";
-    }
-    update_info(&u);
-    if (u.state == UP_AVAILABLE) { snprintf(b, sizeof b, "Install version %s", u.version); return b; }
-    if (u.state == UP_LOADING) { snprintf(b, sizeof b, "Installing version %s", u.version); snprintf(right, rsz, "%d%%", u.percent); return b; }
-    if (u.state == UP_DONE) return "Close CellTV to finish the update";
-    snprintf(right, rsz, "%s", u.state == UP_CHECKING ? "Checking…" : u.state == UP_CURRENT ? "Up to date" : "");
-    return "Check for updates";
+    static const char *const t[] = { "Server address (example: http://server.com:8080)", "Username", "Password", "Name of this playlist" };
+    if (fstep == ASK_LABEL && target < 0) suggest_name(&draft);
+    plat_text_begin(form == F_M3U && !fstep ? "Playlist address (M3U)" : t[fstep], fstep == ASK_URL ? draft.url[0] ? draft.url : "http://" : fstep == ASK_USER ? draft.user : fstep == ASK_PASS ? draft.pass : draft.name,
+                    fstep == ASK_PASS ? TEXT_PASSWORD : fstep == ASK_LABEL ? TEXT_NAME : TEXT_ADDRESS);
 }
-/* what an entry does, for the card next to it */
-static const char *sethelp(int i)
+static void form_start(int what, int of)
 {
-    UpdateInfo u;
-    switch (i) {
-    case S_XTREAM: return "Sign in with the server address, username and password from your TV provider.";
-    case S_M3U: return "Type the web address of a playlist, often ending in .m3u or .m3u8.";
-    case S_USB: return "Reads celltv.txt or playlist.m3u from a USB drive, so you don't have to type long addresses with the controller.";
-    case S_FIT: return "Makes all of CellTV smaller, including the picture. Use this if your TV cuts off the edges.";
-    case S_TV: return "Automatic follows the display settings of the PS3. Change this if people look too wide or too thin on every channel.";
-    case S_RELOAD: return "Gets the channel list again, with anything your provider has added. Icons are downloaded again too.";
-    case S_ICONS: return "Shows the logo of each channel in the lists. The first time, they take a moment to appear.";
-    case S_LOOK: return "Light or dark mode, the accent colour and animations.";
-    case S_THEME: return "Scheduled is light during the day and dark at night, at the times you choose.";
-    case S_LIGHT: return "The time of day when light mode begins, by the clock of your PS3.";
-    case S_DARK: return "The time of day when dark mode begins, by the clock of your PS3.";
-    case S_ACCENT: return "The colour of the highlight, the titles and the logo.";
-    case S_ANIM: return "Smooth movements and fades. Turn them off if the menu feels slow.";
-    case S_AUTO: return "Looks for a new version each time CellTV starts and tells you if there is one. It never installs anything by itself.";
-    case S_CERT: return "Connects even if a server cannot prove who it is. This is less secure, so only turn it on if your provider does not work without it.";
+    if (of < 0 && list_full()) return;
+    form = what; target = of; fstep = what == F_RENAME ? ASK_LABEL : ASK_URL;
+    if (of < 0) { memset(&draft, 0, sizeof draft); draft.type = what == F_XTREAM ? SRC_XTREAM : SRC_M3U; } else draft = lists[of];
+    form_next();
+}
+void app_text_done(const char *s)
+{
+    int f = form, n, optional = fstep == ASK_LABEL && target < 0;      /* a new one has a name already */
+    dirty = 1;
+    if (!f || (!s && !optional)) { form = F_NONE; return; }
+    if (!s) s = "";
+    while (*s == ' ') s++;
+    n = strlen(s); while (n && s[n - 1] == ' ') n--;
+    if (!n || (n == 7 && !strncmp(s, "http://", 7))) { if (!optional) { say("Nothing entered."); form = F_NONE; return; } }
+    else switch (fstep) {
+    case ASK_URL: snprintf(draft.url, sizeof draft.url, "%.*s", n, s); break;
+    case ASK_USER: snprintf(draft.user, sizeof draft.user, "%.*s", n, s); break;
+    case ASK_PASS: snprintf(draft.pass, sizeof draft.pass, "%.*s", n, s); break;
+    case ASK_LABEL: snprintf(draft.name, sizeof draft.name, "%.*s", n, s); break;
     }
-    update_info(&u);
-    return u.state == UP_AVAILABLE ? "Downloads and installs the new version. Your channels and settings stay." : u.state == UP_DONE ? "The new version is used the next time you start CellTV." : "Looks for a new version of CellTV now. You decide whether to install it.";
+    fstep = f == F_M3U && fstep == ASK_URL ? ASK_LABEL : fstep + 1;
+    if (fstep < (target < 0 ? ASK_LABEL + 1 : ASK_LABEL)) { form_next(); return; }
+    form = F_NONE;
+    if (target < 0) { if ((n = add_list(&draft)) >= 0) use_list(n, 1); return; }
+    lists[target] = draft;
+    if (target == cur && f != F_RENAME) use_list(cur, 1); else save_config();
+}
+
+/* into: the playlist whose file is copied again, or -1 to add what is on the drive */
+static void usb_import(int into)
+{
+    int i, k, n, use, to = -1, added = 0; const char *d; char p[256], m[96]; FILE *f; Source *in;
+    if (into < 0 && list_full()) return;
+    for (i = 0; (d = plat_usb_path(i)); i++) {
+        if (into < 0 && (in = malloc(MAXLISTS * sizeof *in))) {
+            snprintf(p, sizeof p, "%s/celltv.txt", d); n = read_config(p, in, &use);
+            for (k = 0; k < n; k++) { int at = add_list(&in[k]); if (at >= 0) added++; if (k == use || to < 0) to = at; }
+            free(in);
+            if (n) {
+                look_update(0);
+                if (to >= 0) use_list(to, 1); else save_config();
+                snprintf(m, sizeof m, added < n ? "%d of %d playlists imported. There is no room for more." : n > 1 ? "%d playlists imported from the USB drive." : "Playlist imported from the USB drive.", added, n);
+                say(m); return;
+            }
+        }
+        snprintf(p, sizeof p, "%s/playlist.m3u", d);
+        f = fopen(p, "rb");
+        if (f) {
+            char *b = malloc(65536), name[40]; size_t got; int bad; FILE *o; Source s;
+            memset(&s, 0, sizeof s); s.type = SRC_M3U;
+            if (into < 0) snprintf(name, sizeof name, "playlist-%d.m3u", free_id()); else snprintf(name, sizeof name, "%s", lists[into].url + strlen(plat_data_dir));
+            o = save_open(name); bad = !o || !b;
+            while (!bad && (got = fread(b, 1, 65536, f)) > 0) bad = fwrite(b, 1, got, o) != got;
+            bad |= ferror(f);
+            fclose(f); free(b);
+            if (bad) {             /* a copy from before stays */
+                if (o) { fclose(o); snprintf(p, sizeof p, "%s.new", name); remove(path(p)); }
+                say("Could not copy the playlist."); return;
+            }
+            save_close(o, name);
+            snprintf(s.url, sizeof s.url, "%s", path(name));
+            if (into < 0) use_list(add_list(&s), 1); else if (into == cur) use_list(cur, 1);
+            say("Playlist copied from the USB drive."); return;
+        }
+    }
+    say(into < 0 ? "No celltv.txt or playlist.m3u found on a USB drive." : "No playlist.m3u found on a USB drive.");
+}
+
+/* ---- settings ---- */
+enum { S_END, S_PLAYLISTS, S_LOOK, S_SCREEN, S_UPDATES, S_MINE, S_ADD, S_RELOAD, S_CERT, S_XTREAM, S_M3U, S_USB, S_USE, S_RENAME, S_EDIT, S_REMOVE,
+       S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ICONS, S_ANIM, S_SOUNDS, S_FIT, S_TV, S_UPDATE, S_AUTO, S_LIST };      /* S_LIST + i: a saved playlist */
+_Static_assert(MAXLISTS >= 8, "arrays for rows have this size");
+static const struct { const char *title; int up; uint8_t row[8]; } pages[NPAGE] = {      /* up: where Back leads */
+    [PG_SETUP]   = { "", PG_SETUP, { S_XTREAM, S_M3U, S_USB, S_FIT, S_TV } },
+    [PG_ROOT]    = { "Settings", PG_ROOT, { S_PLAYLISTS, S_LOOK, S_SCREEN, S_UPDATES } },
+    [PG_LISTS]   = { "Playlists", PG_ROOT, { S_MINE, S_ADD, S_RELOAD, S_CERT } },
+    [PG_MINE]    = { "My playlists", PG_LISTS, { S_END } },
+    [PG_ONE]     = { "", PG_MINE, { S_USE, S_RENAME, S_EDIT, S_REMOVE } },
+    [PG_ADD]     = { "Add a playlist", PG_LISTS, { S_XTREAM, S_M3U, S_USB } },
+    [PG_LOOK]    = { "Appearance", PG_ROOT, { S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ICONS, S_ANIM, S_SOUNDS } },
+    [PG_SCREEN]  = { "Screen", PG_ROOT, { S_FIT, S_TV } },
+    [PG_UPDATES] = { "Updates", PG_ROOT, { S_UPDATE, S_AUTO } } };
+/* opens: a page. value: to go through with left and right. help: for the card next to it */
+static const struct { const char *name; int opens, value; const char *help; } sets[S_LIST] = {
+    [S_PLAYLISTS] = { "Playlists", PG_LISTS, 0, "Switch between your TV providers and playlists, add new ones, or reload the channels." },
+    [S_LOOK]   = { "Appearance", PG_LOOK, 0, "Light or dark mode, the accent colour, channel icons, animations and menu sounds." },
+    [S_SCREEN] = { "Screen", PG_SCREEN, 0, "For televisions that cut off the edges or show the picture too wide or too thin." },
+    [S_UPDATES] = { "Updates", PG_UPDATES, 0, "Get the newest version of CellTV." },
+    [S_MINE]   = { "My playlists", PG_MINE, 0, "Everything you have added. Switch to another one here, or rename, change and remove them." },
+    [S_ADD]    = { "Add a playlist", PG_ADD, 0, "Log in to a provider, type an address or import from a USB drive. The ones you have now stay." },
+    [S_RELOAD] = { "Reload channels", 0, 0, "Gets the channel list again, with anything your provider has added. Icons are downloaded again too." },
+    [S_CERT]   = { "Allow untrusted HTTPS certificates", 0, 1, "Connects even if a server cannot prove who it is. This is less secure, so only turn it on if your provider does not work without it." },
+    [S_XTREAM] = { "Log in with Xtream Codes", 0, 0, "Sign in with the server address, username and password from your TV provider." },
+    [S_M3U]    = { "Enter a playlist address (M3U)", 0, 0, "Type the web address of a playlist, often ending in .m3u or .m3u8." },
+    [S_USB]    = { "Import from a USB drive", 0, 0, "Reads celltv.txt or playlist.m3u from a USB drive, so you don't have to type long addresses with the controller." },
+    [S_USE]    = { "Use this playlist", 0, 0, "Switches to this playlist and loads its channels." },
+    [S_RENAME] = { "Rename", 0, 0, "Give it a name that you recognise." },
+    [S_EDIT]   = { NULL, 0, 0, NULL },
+    [S_REMOVE] = { "Remove", 0, 0, "Removes this playlist from CellTV together with its favourites. Nothing changes at your provider." },
+    [S_THEME]  = { "Theme", 0, 1, "Scheduled is light during the day and dark at night, at the times you choose." },
+    [S_LIGHT]  = { "Light mode starts", 0, 1, "The time of day when light mode begins, by the clock of your PS3." },
+    [S_DARK]   = { "Dark mode starts", 0, 1, "The time of day when dark mode begins, by the clock of your PS3." },
+    [S_ACCENT] = { "Accent colour", 0, 1, "The colour of the highlight, the titles and the logo." },
+    [S_ICONS]  = { "Channel icons", 0, 1, "Shows the logo of each channel in the lists. The first time, they take a moment to appear. Turn them off if the lists feel slow." },
+    [S_ANIM]   = { "Animations", 0, 1, "Smooth movements and fades. Turn them off if the menu feels slow." },
+    [S_SOUNDS] = { "Menu sounds", 0, 1, "Quiet sounds as you move through the menus. They never play while you watch something." },
+    [S_FIT]    = { "Screen size", 0, 0, "Makes all of CellTV smaller, including the picture. Use this if your TV cuts off the edges." },
+    [S_TV]     = { "Aspect ratio", 0, 1, "Automatic follows the display settings of the PS3. Change this if the picture looks too wide or too thin on every channel." },
+    [S_UPDATE] = { NULL, 0, 0, NULL },
+    [S_AUTO]   = { "Look for updates at start", 0, 1, "Looks for a new version each time CellTV starts and tells you if there is one. It never installs anything by itself." } };
+static int psel[NPAGE], one, sure;             /* one: the playlist on PG_ONE. sure: Remove was pressed once */
+
+/* What is on the page now; returns the number of rows. */
+static int set_rows(int *id)
+{
+    int i, n = 0; const uint8_t *r = pages[page].row;
+    if (page == PG_MINE) { for (i = 0; i < nlists; i++) id[i] = S_LIST + i; return nlists; }
+    for (; *r; r++) if (!((*r == S_LIGHT || *r == S_DARK) && theme != TH_TIMED) && !(*r == S_USE && one == cur)) id[n++] = *r;
+    return n;
+}
+
+/* The text of an entry, and what stands at its right end. */
+static const char *set_name(int i, char *right, size_t rsz)
+{
+    static char b[80]; UpdateInfo u; int w, h; size_t n;
+    right[0] = 0;
+    if (i >= S_LIST) { if (i - S_LIST == cur) snprintf(right, rsz, "In use"); return lists[i - S_LIST].name; }
+    switch (i) {
+    case S_PLAYLISTS: snprintf(right, rsz, "%s", lists[cur].name); break;
+    case S_MINE: snprintf(right, rsz, "%d", nlists); break;
+    case S_TV: case S_SCREEN: case S_FIT:
+        if (i != S_FIT) snprintf(right, rsz, tv ? "%s" : "Automatic (%s)", tvname[tv ? tv : app_shape_usual < 1.5f ? TV_4_3 : TV_16_9]);
+        if (i == S_TV) break;
+        n = strlen(right); app_screen_size(&w, &h);
+        snprintf(right + n, rsz - n, w == h ? "%s%d%%" : "%s%d%% x %d%%", n ? ", " : "", w, h);
+        break;
+    case S_LOOK: snprintf(right, rsz, "%s, %s", themename[theme], accents[accent].name); break;
+    case S_THEME: snprintf(right, rsz, "%s", themename[theme]); break;
+    case S_LIGHT: time_text(right, rsz, light_from); break;
+    case S_DARK: time_text(right, rsz, dark_from); break;
+    case S_ACCENT: snprintf(right, rsz, "%s", accents[accent].name); break;
+    case S_ICONS: case S_ANIM: case S_SOUNDS: case S_AUTO: case S_CERT: snprintf(right, rsz, "%s", (i == S_ICONS ? opt_icons : i == S_ANIM ? opt_anim : i == S_SOUNDS ? opt_sounds : i == S_AUTO ? opt_update : net_insecure) ? "On" : "Off"); break;
+    case S_REMOVE: if (sure) return "Press " I_CROSS "again to remove it"; break;
+    case S_EDIT: return from_usb(&lists[one]) ? "Copy again from a USB drive" : lists[one].type == SRC_XTREAM ? "Change the login" : "Change the address";
+    case S_UPDATES: case S_UPDATE:
+        update_info(&u);
+        snprintf(right, rsz, "%s", u.state == UP_CHECKING ? "Checking…" : u.state == UP_CURRENT ? "Up to date" : "");
+        if (i == S_UPDATES) { if (u.state == UP_AVAILABLE) snprintf(right, rsz, "Version %s", u.version); break; }
+        if (u.state == UP_AVAILABLE) { snprintf(b, sizeof b, "Install version %s", u.version); return b; }
+        if (u.state == UP_LOADING) { snprintf(b, sizeof b, "Installing version %s", u.version); snprintf(right, rsz, "%d%%", u.percent); return b; }
+        return u.state == UP_DONE ? "Close CellTV to finish the update" : "Check for updates";
+    }
+    if (sets[i].opens) { n = strlen(right); snprintf(right + n, rsz - n, "%s\xE2\x80\xBA", n ? "  " : ""); }
+    return sets[i].name;
+}
+static void set_help(int i, char *o, size_t n)
+{
+    UpdateInfo u; const char *s = i < S_LIST ? sets[i].help : NULL;
+    if (i >= S_LIST) {
+        const Source *p = &lists[i - S_LIST]; char h[80], e[48] = ""; int now = i - S_LIST == cur;
+        server_name(p, h, sizeof h);
+        if (now && atol(expiry) > 0) { time_t x = atol(expiry); strftime(e, sizeof e, " Subscription ends %d %b %Y.", gmtime(&x)); }
+        snprintf(o, n, "%s%s%s.%s Press %s" I_SQUARE "to rename, change or remove it.", p->type == SRC_XTREAM ? "Xtream Codes login" : from_usb(p) ? "Playlist from a USB drive" : "Playlist", h[0] ? " at " : "", h, e, now ? "" : I_CROSS "to use it, or ");
+        return;
+    }
+    if (i == S_EDIT) s = from_usb(&lists[one]) ? "Reads playlist.m3u from a USB drive again. Your favourites stay." : "For a new password or address. Your favourites stay.";
+    if (i == S_UPDATE) {
+        update_info(&u);
+        s = u.state == UP_AVAILABLE ? "Downloads and installs the new version. Your channels and settings stay." : u.state == UP_DONE ? "The new version is used the next time you start CellTV." : "Looks for a new version of CellTV now. You decide whether to install it.";
+    }
+    snprintf(o, n, "%s", s);
 }
 static int up_asked;                            /* the user pressed the button, so report the result */
 static int64_t up_due;                          /* when to look for updates by itself, or 0 */
-static void setact(int i)
+static void set_open(int to) { if (changed) save_config(); if (to != pages[page].up) psel[to] = to == PG_MINE ? cur : 0; page = to; sure = 0; }
+static void set_act(int i)
 {
     UpdateInfo u;
-    draft = src;
+    if (sets[i].opens) { set_open(sets[i].opens); return; }
     switch (i) {
-    case S_XTREAM: form = 1; fstep = 0; if (src.type != SRC_XTREAM) memset(&draft, 0, sizeof draft); form_next(); break;
-    case S_M3U: form = 2; form_next(); break;
-    case S_USB: usb_import(); break;
+    case S_XTREAM: form_start(F_XTREAM, -1); break;
+    case S_M3U: form_start(F_M3U, -1); break;
+    case S_USB: usb_import(-1); break;
+    case S_USE: use_list(one, 1); break;
+    case S_RENAME: form_start(F_RENAME, one); break;
+    case S_EDIT: if (from_usb(&lists[one])) usb_import(one); else form_start(lists[one].type == SRC_XTREAM ? F_XTREAM : F_M3U, one); break;
+    case S_REMOVE: if (sure) { set_open(PG_MINE); remove_list(one); psel[PG_MINE] = cur; } else sure = 1; break;
+    case S_RELOAD: icons_refresh(); source_changed(1); break;
     case S_FIT: fitting = 1; app_screen_size(&size_w, &size_h); break;
-    case S_TV: tv = wrapi(tv, 1, NTV); save_config(); break;
-    case S_RELOAD: icons_refresh(); source_changed(); break;
-    case S_LOOK: look = 1; looksel = 0; break;
-    case S_ICONS:
-        opt_icons = !opt_icons; icons_told = icons_failed = 0; save_config();
-        if (opt_icons && cat[0].loaded && !cat[0].with_icons) { icons_told = 1; say("Getting the icons for your channels."); }
-        break;
-    case S_AUTO: opt_update = !opt_update; save_config(); break;
-    case S_CERT: net_insecure = !net_insecure; save_config(); break;
     case S_UPDATE:
         update_info(&u); up_asked = 1; up_due = 0;
         if (u.state == UP_DONE) app_quit = 1;
         else if (u.state == UP_AVAILABLE) update_install();
         else if (u.state != UP_LOADING && u.state != UP_CHECKING) update_check();
     }
-    dirty = 1;
 }
-
-/* The page Appearance: every row is a value to go through, forwards or backwards. */
-static void look_input(unsigned k)
+static void set_value(int i, int step)
 {
-    static int changed; int d = (k & K_DOWN ? 1 : 0) - (k & K_UP ? 1 : 0), step = (k & (K_RIGHT | K_OK) ? 1 : 0) - (k & K_LEFT ? 1 : 0);
-    if (d) { looksel = wrapi(looksel, d, nset()); return; }
-    if (k & K_BACK) { look = 0; if (changed) save_config(); changed = 0; return; }
-    if (!step) return;
     changed = 1;
-    switch (set_id(looksel)) {
+    switch (i) {
     case S_THEME: theme = wrapi(theme, step, NTHEME); break;
     case S_LIGHT: light_from = (light_from + step * 15 + 1440) % 1440; break;
     case S_DARK: dark_from = (dark_from + step * 15 + 1440) % 1440; break;
     case S_ACCENT: accent = wrapi(accent, step, NACCENT); break;
     case S_ANIM: opt_anim = !opt_anim; break;
+    case S_SOUNDS: opt_sounds = !opt_sounds; break;
+    case S_TV: tv = wrapi(tv, step, NTV); break;
+    case S_AUTO: opt_update = !opt_update; break;
+    case S_CERT: net_insecure = !net_insecure; break;
+    case S_ICONS:
+        opt_icons = !opt_icons; icons_told = icons_failed = 0;
+        if (opt_icons && cat[0].loaded && !cat[0].with_icons) { icons_told = 1; say("Getting the icons for your channels."); }
+        break;
     }
     look_update(0);
+}
+static void set_input(unsigned k)
+{
+    int id[MAXLISTS], n = set_rows(id), row = psel[page], d = (k & K_DOWN ? 1 : 0) - (k & K_UP ? 1 : 0), step = (k & (K_RIGHT | K_OK) ? 1 : 0) - (k & K_LEFT ? 1 : 0);
+    if (d) { psel[page] = wrapi(row, d, n); sure = 0; }
+    else if ((k & K_BACK) || (page == PG_ROOT && (k & K_LEFT))) { if (page == PG_ROOT) col = 0; else set_open(pages[page].up); }
+    else if (page == PG_MINE) {
+        if (k & K_SQUARE) { one = row; set_open(PG_ONE); }
+        else if (k & K_OK) { if (row != cur) use_list(row, 1); else { tab = TAB_LIVE; col = 0; page = PG_ROOT; } }
+    }
+    else if (sets[id[row]].value) { if (step) set_value(id[row], step); }
+    else if ((k & K_OK) || ((k & K_RIGHT) && sets[id[row]].opens)) set_act(id[row]);
 }
 
 /* Tells the user about updates, but never while something is playing. */
@@ -640,7 +839,7 @@ static void update_poll(void)
     if (u.state != last || u.state == UP_LOADING) { static int pct; if (u.state != last || u.percent != pct) dirty = 1; pct = u.percent; }
     if (scr == SCR_PLAY) return;
     if (u.state == UP_AVAILABLE && last != u.state && (!told || up_asked)) {
-        snprintf(m, sizeof m, "Version %s is available. %s", u.version, scr == SCR_SETUP ? "You can install it in Settings later." : up_asked ? u.notes : "You can install it in Settings.");
+        snprintf(m, sizeof m, "Version %s is available. %s", u.version, scr == SCR_SETUP ? "You can install it later." : up_asked ? u.notes : "You can install it under Settings, Updates.");
         say(m); told = 1;
     } else if (u.state == UP_FAILED && last != u.state && up_asked) say(u.msg);
     else if (u.state == UP_DONE && last != u.state) say("The update is installed. Close CellTV and start it again to use it.");
@@ -735,11 +934,9 @@ static int bar_wanted(int64_t t)
     if (bar_off) return 0;
     return t < bar_until || last_state == PL_ENDED || (last_state == PL_BUFFERING && buffering_since && t - buffering_since > 700000);
 }
-void app_input(unsigned k)
+static void press(unsigned k)
 {
     int d = (k & K_DOWN ? 1 : 0) - (k & K_UP ? 1 : 0);
-    if (!k) return;
-    dirty = 1;
     if (fitting) { fit_input(k); return; }
     if (scr == SCR_PLAY) {
         PlayerInfo p; int seek, shown = bar_wanted(now_us());
@@ -764,11 +961,11 @@ void app_input(unsigned k)
         else if (seek) say("You cannot skip within this file.");
         return;
     }
-    if (scr == SCR_SETUP) {
-        if (d) setsel = wrapi(setsel, d, nset());
-        if (k & K_OK) setact(setsel);
-        return;
+    if ((k & K_SELECT) && scr != SCR_SETUP) {              /* straight to the settings, from anywhere */
+        if (job && job->type == JOB_EPISODES) { job_drop(); notice_until = 0; }      /* they would take over the screen */
+        scr = SCR_BROWSE; tab = TAB_SETTINGS; col = 1; go_in = 0; set_open(PG_ROOT); return;
     }
+    if (scr == SCR_SETUP || (scr == SCR_BROWSE && tab == TAB_SETTINGS && col)) { set_input(k); return; }
     if (scr == SCR_EPISODES) {
         if (d) epsel = wrapi(epsel, d, eps.nitems);
         if (k & K_L1) epsel = clampi(epsel - 10, eps.nitems);
@@ -778,24 +975,21 @@ void app_input(unsigned k)
         return;
     }
     /* browse */
-    if (look) { look_input(k); return; }
     build_view();
     if (k & (K_UP | K_DOWN | K_LEFT)) go_in = 0;
     if (col == 0 && (k & (K_RIGHT | K_OK))) go_in = 1;     /* pressed while it still loads: open it when it is there */
     if (k & K_LEFT) { if (col == 2 && tab == TAB_FAV) col = 0; else if (col) col--; }
     if (k & K_RIGHT) { if (tab == TAB_SETTINGS) col = 1; else if (tab == TAB_FAV) col = nview ? 2 : 0; else if (col < 2 && cat[tab].nitems) col++; }
     if (k & K_BACK) { if (col) col = col == 2 && tab == TAB_FAV ? 0 : col - 1; }
+    if (tab == TAB_SETTINGS && col) return;
     if (col == 0) {
         if (d) { tab = wrapi(tab, d, NTABS); tab_t0 = now_us(); }
         else if (k & K_OK) {
             if (tab == TAB_SETTINGS) col = 1;
             else if (tab == TAB_FAV) col = nview ? 2 : 0;
             else if (cat[tab].nitems) col = 1;
-            else if (!job && src.type) { if (tab == 0) source_changed(); loaderr[tab][0] = 0; }
+            else if (!job && src.type) { if (tab == 0) source_changed(1); loaderr[tab][0] = 0; }
         }
-    } else if (tab == TAB_SETTINGS) {
-        if (d) setsel = wrapi(setsel, d, nset());
-        if (k & K_OK) setact(setsel);
     } else if (col == 1) {
         int n = cat[tab].ngroups + 1, o = gsel[tab];
         if (d) gsel[tab] = wrapi(gsel[tab], d, n);
@@ -810,6 +1004,27 @@ void app_input(unsigned k)
         if (k & K_SQUARE && nview) { int kd; Item *it = vitem(isel[tab], &kd); toggle_fav(kd, it); build_view(); if (!nview) col = 0; }
         else if (k & K_OK) activate(isel[tab]);
     }
+}
+
+/* Changes with everything a button can move or set in the menus. */
+static unsigned situation(void)
+{
+    const int v[] = { scr, tab, col, page, psel[page], gsel[tab], isel[tab], epsel, fav_gen, fitting, size_w, size_h, theme, accent, light_from, dark_from, tv,
+                      opt_anim, opt_sounds, opt_update, opt_icons, net_insecure };
+    unsigned h = 0; size_t i;
+    for (i = 0; i < sizeof v / sizeof *v; i++) h = h * 1000003 + v[i];
+    return h;
+}
+
+void app_input(unsigned k)
+{
+    int watching = scr == SCR_PLAY; unsigned was;
+    if (!k) return;
+    dirty = 1; was = situation();
+    press(k);
+    if (watching || !opt_sounds) return;
+    if (k & K_OK) sounds_play(SND_ENTER);
+    else if (was != situation()) sounds_play(k & K_BACK ? SND_BACK : k & (K_SQUARE | K_SELECT) ? SND_ENTER : SND_MOVE);      /* silent at the end of the road */
 }
 
 /* ---- drawing ---- */
@@ -843,18 +1058,20 @@ static void draw_icon(int x, int y, const IconView *v)
     ui_image(x, y, ICON_W, ICON_H, v->pix, a);
 }
 
-/* a list with a highlight that slides and rows that scroll */
-typedef struct { float pos, scroll, focus; int ready, sel, up; } List;      /* up: the last step went up */
+/* A list with a highlight that slides and rows that scroll. at: where the list is for the user: still
+ * AHEAD, HERE, or PAST, to the left of what is used now, which greys it a little. focus and past follow, from 0 to 1. */
+enum { AHEAD = -1, HERE, PAST };
+typedef struct { float pos, scroll, focus, past; int ready, sel, up; } List;      /* up: the last step went up */
 static List l_tab, l_group, l_item, l_set, l_ep;
-typedef struct { const char *text; char right[40]; int star; } Row;
+typedef struct { const char *text; char right[100]; int star; } Row;
 typedef void (*RowFn)(int i, Row *r);
 typedef const char *(*IconFn)(int i);          /* address of a row's icon */
 
 static int first_row(int sel, int n) { int f = sel - ROWS / 2; if (f > n - ROWS) f = n - ROWS; return f < 0 ? 0 : f; }
-static void move_list(List *l, int n, int sel, int focus)
+static void move_list(List *l, int n, int sel, int at)
 {
     int first = first_row(sel, n); float d;
-    if (!l->ready) { l->pos = l->sel = sel; l->scroll = first; l->focus = focus; l->up = 0; l->ready = 1; }
+    if (!l->ready) { l->pos = l->sel = sel; l->scroll = first; l->focus = at == HERE; l->past = at == PAST; l->up = 0; l->ready = 1; }
     if (sel != l->sel) { l->up = sel < l->sel; l->sel = sel; }
     d = sel - l->pos;
     if (fabsf(d) > ROWS * 1.5f) {              /* far away: arrive from two rows off instead of racing past thousands */
@@ -862,7 +1079,7 @@ static void move_list(List *l, int n, int sel, int focus)
         if (l->scroll > n - ROWS) l->scroll = n - ROWS;
         if (l->scroll < 0) l->scroll = 0;
     }
-    glide(&l->pos, sel, .045f, .01f); glide(&l->scroll, first, .06f, .01f); glide(&l->focus, focus, .05f, .02f);
+    glide(&l->pos, sel, .045f, .01f); glide(&l->scroll, first, .06f, .01f); glide(&l->focus, at == HERE, .05f, .02f); glide(&l->past, at == PAST, .05f, .02f);
 }
 
 static void draw_row(int x, int y, int w, const Row *r, const IconView *v, uint32_t text, uint32_t dim, uint32_t mark)
@@ -874,10 +1091,10 @@ static void draw_row(int x, int y, int w, const Row *r, const IconView *v, uint3
     ui_text(tx, y + 10, 23, text, r->text, x + w - tx - rw - 12);
 }
 
-static void draw_list(List *l, int x, int y, int w, int n, int sel, int focus, RowFn fn, IconFn icon)
+static void draw_list(List *l, int x, int y, int w, int n, int sel, int at, RowFn fn, IconFn icon)
 {
-    Row row[ROWS + 1]; IconView iv[ROWS + 1]; int sc, hy, top, bot, i, first, m, h = ROWS * ROW;
-    move_list(l, n, sel, focus);
+    Row row[ROWS + 1]; IconView iv[ROWS + 1]; int sc, hy, top, bot, i, first, m, h = ROWS * ROW; uint32_t grey;
+    move_list(l, n, sel, at);
     sc = (int)(l->scroll * ROW + .5f); hy = y + (int)(l->pos * ROW + .5f) - sc + 2; first = sc / ROW;
     for (m = 0; first + m < n && (first + m) * ROW - sc < h; m++) { row[m].right[0] = 0; row[m].star = 0; fn(first + m, &row[m]); }
     if (icon) {
@@ -892,8 +1109,8 @@ static void draw_list(List *l, int x, int y, int w, int n, int sel, int focus, R
         }
         icons_view(url, all, m, iv);
     }
-    ui_clip(x, y, w, h);
-    for (i = 0; i < m; i++) { int ry = y + (first + i) * ROW - sc; if (ry + 2 != hy) draw_row(x, ry, w, &row[i], icon ? &iv[i] : NULL, C_TEXT, C_DIM, C_ACCTEXT); }
+    ui_clip(x, y, w, h); grey = ui_mix(C_TEXT, C_DIM, l->past);
+    for (i = 0; i < m; i++) { int ry = y + (first + i) * ROW - sc; if (ry + 2 != hy) draw_row(x, ry, w, &row[i], icon ? &iv[i] : NULL, grey, C_DIM, C_ACCTEXT); }
     /* the highlight covers the rows, then their text again in dark, only inside it */
     ui_round(x, hy, w, ROW - 4, 8, ui_mix(C_PANEL, C_ACCENT, l->focus));
     top = hy < y ? y : hy; bot = hy + ROW - 4 > y + h ? y + h : hy + ROW - 4;
@@ -1033,7 +1250,7 @@ static int para(int cx, int y, int w, int size, uint32_t c, const char *s) { ret
 static int spinning;
 static void spinner(int cx, int cy, int r) { if (opt_anim) { ui_spinner(cx, cy, r, C_ACCTEXT, (now_t % 900000) / 900000.f); spinning = 1; } }
 
-static void row_set(int i, Row *r) { r->text = setname(set_id(i), r->right, sizeof r->right); }
+static void row_set(int i, Row *r) { int id[MAXLISTS]; set_rows(id); r->text = set_name(id[i], r->right, sizeof r->right); }
 static void row_tab(int i, Row *r) { r->text = tabname[i]; }
 static void row_group(int i, Row *r)
 {
@@ -1056,12 +1273,12 @@ static float help_fade(int id)
     if (id != help_id) { help_t0 = now_t + (help_id < 0 ? 0 : 120000); help_id = id; }
     return since(help_t0, 260);
 }
-static void draw_help(int y0, int row, int shown)
+static void draw_help(int y0, int id, int row, int shown)
 {
-    enum { X = 866, W = UI_W - 58 - X, PAD = 20 }; int id = set_id(row), i, bottom, h, y, x; char s[240]; float a, was = scr_a;
+    enum { X = 866, W = UI_W - 58 - X, PAD = 20 }; int i, bottom, h, y, x; char s[320]; float a, was = scr_a;
     if (!shown) { help_id = -1; return; }          /* before the fade begins: it asks for more pictures */
     a = help_fade(id);
-    snprintf(s, sizeof s, "%s%s", sethelp(id), id <= S_USB ? " This replaces the channels you have now." : "");
+    set_help(id, s, sizeof s);
     bottom = wrapped(0, 0, W - 2 * PAD, 20, -1, s, 0) - 8 + 2 * PAD; h = bottom + (id == S_ACCENT ? 42 : 0); y = y0 + row * ROW + 2; x = X + (int)((1 - a) * 16);
     if (y + h > y0 + ROWS * ROW - 10) y = y0 + ROWS * ROW - 10 - h;
     ui_alpha(was * a);
@@ -1077,61 +1294,65 @@ static void draw_help(int y0, int row, int shown)
 
 static void draw_setup(void)
 {
-    float a;
+    float a; int id[MAXLISTS], n = set_rows(id), row = psel[page]; char s[320];
     ui_logo(338, 70, 72); ui_text(432, 80, 54, C_ACCTEXT, APP_NAME, 0);
     ui_text(340, 160, 24, C_TEXT, "Add your TV provider or playlist to begin.", 0);
-    draw_list(&l_set, 324, 214, 620, nset(), setsel, 1, row_set, NULL);
-    a = help_fade(setsel); ui_alpha(scr_a * a);
-    wrapped(340 + (int)((1 - a) * 16), 462, 600, 21, C_DIM, sethelp(setsel), 0);
+    draw_list(&l_set, 324, 214, 620, n, row, HERE, row_set, NULL);
+    a = help_fade(id[row]); ui_alpha(scr_a * a);
+    set_help(id[row], s, sizeof s); wrapped(340 + (int)((1 - a) * 16), 462, 600, 21, C_DIM, s, 0);
     ui_alpha(scr_a);
     draw_clock();
-    hint(I_CROSS "Select", I_UPDOWN "Move");
+    hint(sets[id[row]].value ? I_LEFTRIGHT "Change" : I_CROSS "Select", I_UPDOWN "Move");
+}
+
+static void draw_settings(int y0)
+{
+    int id[MAXLISTS], n = set_rows(id), row = psel[page], p, k = 0, way[4], x = 286;
+    for (p = page; ; p = pages[p].up) { way[k++] = p; if (p == PG_ROOT) break; }
+    while (k--) {
+        const char *s = way[k] == PG_ONE ? lists[one].name : pages[way[k]].title;
+        ui_text(x, 44, 26, k ? C_DIM : C_TEXT, s, 1000 - x); x += ui_text_w(26, s) + 14;
+        if (k) { ui_text(x, 44, 26, C_DIM, "\xE2\x80\xBA", 0); x += 24; }
+    }
+    draw_list(&l_set, 270, y0, 566, n, row, col ? HERE : AHEAD, row_set, NULL);
+    if (page == PG_ROOT) ui_text(286, 622, 18, C_DIM, APP_NAME " " APP_VERSION " is based on OpenTV and is free software (GPL v3 or later). No warranty.", 0);
+    draw_help(y0, id[row], row - first_row(row, n), col == 1);
+    fx(1);
+    if (!col) hint(I_CROSS "Open", NULL);
+    else if (page == PG_MINE) hint(row == cur ? I_CROSS "Open     " I_CIRCLE "Back" : I_CROSS "Use     " I_CIRCLE "Back", I_SQUARE "Options");
+    else hint(sets[id[row]].value ? I_LEFTRIGHT "Change     " I_CIRCLE "Back" : I_CROSS "Select     " I_CIRCLE "Back", NULL);
 }
 
 static void draw_browse(void)
 {
-    static int last_tab = -1, last_group = -1, last_look; int i, y0 = 96, n; char t[200]; float a;
+    static int last_tab = -1, last_group = -1, last_page; int i, y0 = 96, n; float a;
     build_view();
-    if (tab != last_tab || look != last_look) { last_tab = tab; last_look = look; last_group = gsel[tab]; content_t0 = now_t; l_group.ready = l_item.ready = l_set.ready = 0; }
+    if (tab != last_tab || page != last_page) { last_tab = tab; last_page = page; last_group = gsel[tab]; content_t0 = now_t; l_group.ready = l_item.ready = l_set.ready = 0; }
     else if (gsel[tab] != last_group) { last_group = gsel[tab]; items_t0 = now_t; l_item.ready = 0; }
     ui_logo(62, 30, 42); ui_text(118, 34, 34, C_ACCTEXT, APP_NAME, 0);
     draw_clock();
-    draw_list(&l_tab, 48, y0, 190, NTABS, tab, col == 0, row_tab, NULL);
+    draw_list(&l_tab, 48, y0, 190, NTABS, tab, col ? PAST : HERE, row_tab, NULL);
     a = since(content_t0, 200);                    /* a new section fades in and rises a little */
     fx(a); y0 += (int)((1 - a) * 14);
-    ui_text(tab == TAB_SETTINGS ? 286 : 278, 44, 26, C_TEXT, look ? "Settings  \xE2\x80\xBA  Appearance" : tabname[tab], 0);
-    if (tab == TAB_SETTINGS) {
-        draw_list(&l_set, 270, y0, 566, nset(), look ? looksel : setsel, col == 1, row_set, NULL);
-        if (src.type && !look) {
-            const char *h = src.url[0] == 'h' ? strstr(src.url, "://") : NULL; char b[128], e[48] = "";
-            snprintf(b, sizeof b, "%.*s", h ? (int)strcspn(h + 3, "/") : 0, h ? h + 3 : "");
-            if (atol(expiry) > 0) { time_t x = atol(expiry); strftime(e, sizeof e, "     Subscription ends %d %b %Y", gmtime(&x)); }
-            snprintf(t, sizeof t, "%s%s%s%s", src.type == SRC_XTREAM ? "Connected with Xtream Codes" : "Using a playlist", b[0] ? ": " : "", strrchr(b, '@') ? strrchr(b, '@') + 1 : b, e);
-            ui_text(286, y0 + NSET * ROW + 10, 19, C_DIM, t, 920);
-        }
-        if (!look) ui_text(286, 622, 18, C_DIM, APP_NAME " " APP_VERSION " is based on OpenTV and is free software (GPL v3 or later). No warranty.", 0);
-        draw_help(y0, look ? looksel : setsel, col == 1);
-        fx(1);
-        if (look) hint(I_LEFTRIGHT "Change     " I_CIRCLE "Back", NULL);
-        else hint(col ? I_CROSS "Select     " I_CIRCLE "Back" : I_CROSS "Open", NULL);
-        return;
-    }
-    if (tab != TAB_FAV && cat[tab].nitems) draw_list(&l_group, 262, y0, 330, cat[tab].ngroups + 1, gsel[tab], col == 1, row_group, NULL);
+    if (tab == TAB_SETTINGS) { draw_settings(y0); return; }
+    ui_text(278, 44, 26, C_TEXT, tabname[tab], 0);
+    if (nlists > 1) { i = 278 + ui_text_w(26, tabname[tab]) + 20; ui_text(i, 51, 19, C_DIM, lists[cur].name, 1000 - i); }
+    if (tab != TAB_FAV && cat[tab].nitems) draw_list(&l_group, 262, y0, 330, cat[tab].ngroups + 1, gsel[tab], col == 1 ? HERE : col ? PAST : AHEAD, row_group, NULL);
     if (nview) {
         int x = tab == TAB_FAV ? 262 : 618;
         fx(a * (.3f + .7f * since(items_t0, 150)));
-        draw_list(&l_item, x, y0, UI_W - 58 - x, nview, isel[tab], col == 2, row_item, opt_icons && cat[0].icons && tab != TAB_MOVIE && tab != TAB_SERIES ? icon_item : NULL);
+        draw_list(&l_item, x, y0, UI_W - 58 - x, nview, isel[tab], col == 2 ? HERE : AHEAD, row_item, opt_icons && cat[0].icons && tab != TAB_MOVIE && tab != TAB_SERIES ? icon_item : NULL);
         fx(a);
     } else {
-        int lists = tab < TAB_FAV, busy = job && (job->type == JOB_LOGIN || (job->type == JOB_LOAD && (lists ? job->kind == tab : nfav && !cat[job->kind].loaded))); const char *m; char b[80];
-        n = lists ? tab : 0;
+        int section = tab < TAB_FAV, busy = job && (job->type == JOB_LOGIN || (job->type == JOB_LOAD && (section ? job->kind == tab : nfav && !cat[job->kind].loaded))); const char *m; char b[80];
+        n = section ? tab : 0;
         if (busy) { if (job->type == JOB_LOGIN) m = "Connecting…"; else if (job->progress) { snprintf(b, sizeof b, "Loading… %d", job->progress); m = b; } else m = "Loading…"; spinner(760, 280, 24); }
-        else if (lists && loaderr[n][0]) m = loaderr[n];
-        else if (!lists) m = "No favourites yet. Press " I_SQUARE "on a channel to add it.";
+        else if (section && loaderr[n][0]) m = loaderr[n];
+        else if (!section) m = "No favourites yet. Press " I_SQUARE "on a channel to add it.";
         else if (src.type == SRC_M3U && tab) m = "Playlists put everything under Live TV. Movies and series need an Xtream Codes login.";
         else m = cat[tab].loaded ? "Your provider lists nothing here." : "";
-        i = para(760, 330, 700, 25, !busy && lists && loaderr[n][0] ? C_ERROR : C_DIM, m);
-        if (lists && !busy && loaderr[n][0]) para(760, i + 10, 700, 20, C_DIM, "Press " I_CROSS "to try again, or change the login under Settings.");
+        i = para(760, 330, 700, 25, !busy && section && loaderr[n][0] ? C_ERROR : C_DIM, m);
+        if (section && !busy && loaderr[n][0]) para(760, i + 10, 700, 20, C_DIM, "Press " I_CROSS "to try again, or see Settings, Playlists.");
     }
     fx(1);
     /* only what does something here */
@@ -1145,7 +1366,7 @@ static void draw_episodes(void)
 {
     ui_text(80, 40, 28, C_ACCTEXT, "Episodes", 0);
     draw_clock();
-    draw_list(&l_ep, 64, 96, UI_W - 140, eps.nitems, epsel, 1, row_ep, NULL);
+    draw_list(&l_ep, 64, 96, UI_W - 140, eps.nitems, epsel, HERE, row_ep, NULL);
     hint(I_CROSS "Play     " I_CIRCLE "Back", I_L1 I_R1 "Page");
 }
 
@@ -1335,8 +1556,17 @@ int app_draw(uint32_t *pix)
 
 void app_init(void)
 {
-    ui_init(); load_lists();
-    if (read_config(path("source.txt"), &src)) source_changed(); else { memset(&src, 0, sizeof src); scr = SCR_SETUP; }
+    int i, j;
+    ui_init();
+    nlists = read_config(path("source.txt"), lists, &cur);
+    for (i = 0; i < nlists; i++) {
+        for (j = 0; j < i && lists[j].id != lists[i].id; j++) ;
+        if (lists[i].id < 1 || j < i) lists[i].id = free_id();
+        if (!lists[i].name[0]) suggest_name(&lists[i]);
+    }
+    if (nlists) src = lists[cur]; else { scr = SCR_SETUP; page = PG_SETUP; }
+    load_own();
+    if (nlists) source_changed(1);
     clock_s = plat_local_time(&clock_12, &clock_mdy); look_update(1);
     up_due = now_us() + 3000000;
 }
@@ -1345,7 +1575,7 @@ void app_shutdown(void)
 {
     int i; Job *j;
     if (scr == SCR_PLAY) stop_play();
-    if (look) save_config();
+    if (changed) save_config();
     job_drop(); update_stop(); icons_stop();
     /* a thread can be stuck looking up a name: that is not worth waiting for */
     for (i = 0; i < 200 && (j = given_up); ) if (j->done) { given_up = j->next; thread_join(j->t); job_free(j); } else { sleep_us(10000); i++; }

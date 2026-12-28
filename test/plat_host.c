@@ -36,7 +36,8 @@ const char *plat_data_dir = "/tmp/celltv-data/";
 const char *plat_usb_path(int i) { return i ? NULL : "usb"; }
 int audio_out_latency_us = 20000;
 static double energy; static int pulled;
-static void at(void *x) { static float b[512]; int64_t t = now_us(); for (;;) { int i; player_audio_pull(b, 256); for (i = 0; i < 512; i++) energy += b[i] * b[i]; pulled += 256; t += 5333; { int64_t d = t - now_us(); if (d > 0) usleep(d); } } }
+/* SOUND=file keeps all that is heard: floats, stereo, 48 kHz */
+static void at(void *x) { static float b[512]; int64_t t = now_us(); const char *name = getenv("SOUND"); FILE *rec = name ? fopen(name, "wb") : NULL; for (;;) { int i; player_audio_pull(b, 256); if (rec) fwrite(b, 1, sizeof b, rec); for (i = 0; i < 512; i++) energy += b[i] * b[i]; pulled += 256; t += 5333; { int64_t d = t - now_us(); if (d > 0) usleep(d); } } }
 int audio_out_start(void) { thread_start(at, 0, 2, "a"); return 0; }
 int frames_alloc(Frame *f, int n) { int i; for (i = 0; i < n; i++) f[i].pix = malloc(FRAME_W * FRAME_H * 4); return 0; }
 
@@ -64,7 +65,7 @@ void vdec_close(VDec *d) { avcodec_free_context(&d->c); av_frame_free(&d->f); av
 
 static char *answers[16]; static int na, ia;
 static int text_pending;
-void plat_text_begin(const char *t, const char *i, int p) { printf("  [keyboard: %s | %s]\n", t, p ? "***" : i); text_pending = 1; }
+void plat_text_begin(const char *t, const char *i, int p) { printf("  [keyboard: %s | %s]\n", t, p == TEXT_PASSWORD ? "***" : i); text_pending = 1; }
 
 static uint32_t canvas[UI_W * UI_H], out[UI_W * UI_H]; static unsigned char rgb[UI_W * UI_H * 3];
 static Frame *cur;
@@ -107,7 +108,7 @@ int main(int c, char **v)
 {
     int i; static const struct { char k; unsigned b; } km[] = { {'u',K_UP},{'d',K_DOWN},{'l',K_LEFT},{'r',K_RIGHT},{'x',K_OK},{'o',K_BACK},{'s',K_SQUARE},{'e',K_SELECT},{'1',K_L1},{'2',K_R1},{'3',K_L2},{'4',K_R2},{'t',K_TRI} };
     setvbuf(stdout, 0, _IOLBF, 0);
-    net_init(); player_init(); audio_out_start(); app_init();
+    net_init(); player_init(); sounds_init(); audio_out_start(); app_init();
     for (i = 1; i < c; i++) {
         if (!strncmp(v[i], "text:", 5)) answers[na++] = v[i] + 5;
         else if (!strncmp(v[i], "wait:", 5)) run(atof(v[i] + 5));

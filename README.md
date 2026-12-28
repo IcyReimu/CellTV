@@ -21,12 +21,13 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 ## Features
 
 - Xtream Codes logins (live TV, films, series, now/next) and M3U playlists
-- Favourites, categories, resuming films, and very large channel lists
+- Several saved playlists and providers to switch between, each with its own favourites
+- Categories, resuming films, and very large channel lists
 - Aspect ratio, screen size and sound delay controls
 - Dark and light modes with eight accent colours
-- Optional channel icons, and updates from within the app
+- Channel icons, and updates from within the app
 
-![One screen in three looks: dark with blue, light with green, dark with orange](docs/images/themes.png)
+![The settings screen, split down the middle: dark with blue, light with orange](docs/images/themes.png)
 
 ## Install
 
@@ -40,21 +41,23 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 Choose **Log in with Xtream Codes** or **Enter a playlist address**. To avoid typing, put one of these on
 the top level of a USB drive and choose **Import from a USB drive**:
 
-- `celltv.txt`, for example:
+- `celltv.txt`, with as many providers and playlists as you like, up to 20:
 
+      name=Home
       type=xtream
       url=http://server.example:8080
       username=me
       password=secret
 
-  or, for a playlist address:
-
+      name=Free channels
       type=m3u
       url=http://server.example/list.m3u
 
 - `playlist.m3u`, the playlist itself.
 
-Your login is stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/USRDIR/source.txt`.
+Switch between them, or rename and remove them, under **Settings > Playlists > My playlists**.
+
+Your logins are stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/USRDIR/source.txt`.
 
 ## Limits
 
@@ -76,7 +79,7 @@ Your login is stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/US
 | L1 / R1 | Page | Change channel; 5 minutes in a film |
 | L2 | | Next aspect ratio |
 | R2 | | Picture size and sound delay |
-| Select | | Technical details |
+| Select | Settings | Technical details |
 
 ## Reporting bugs
 
