@@ -5,6 +5,7 @@
 #include <stdarg.h>
 #include <pthread.h>
 #include <time.h>
+#include <malloc.h>
 #include <unistd.h>
 #include "../src/celltv.h"
 #include "libavcodec/avcodec.h"
@@ -31,7 +32,7 @@ int64_t plat_local_time(int *h12, int *mdy)
 }
 int plat_random(unsigned char *b, size_t n) { FILE *f = fopen("/dev/urandom", "rb"); int r = fread(b, 1, n, f) != n; fclose(f); return r; }
 void plat_log(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); }
-void plat_memory(int *u, int *h) { *u = *h = 0; }
+void plat_memory(int *u, int *h) { struct mallinfo2 m = mallinfo2(); *u = (int)(m.uordblks >> 10); *h = (int)(m.arena >> 10); }
 const char *plat_data_dir = "/tmp/celltv-data/";
 const char *plat_usb_path(int i) { return i ? NULL : "usb"; }
 int audio_out_latency_us = 20000;
@@ -76,6 +77,7 @@ static void shot(const char *n)
     if (cur && o != 2) { Place p; int half = cur->interlaced && cur->h > 400; app_place(cur, UI_W, UI_H, app_shape(), &p); for (y = 0; y < p.h; y++) for (x = 0; x < p.w; x++) out[(y + p.y) * UI_W + x + p.x] = cur->pix[((y * p.fh / p.h + p.fy) << half) * (cur->stride / 4) + x * p.fw / p.w + p.fx]; }
     if (o == 2) memcpy(out, canvas, sizeof out); else if (o == 1) memcpy(out + (y0 + dy) * UI_W, canvas + y0 * UI_W, (y1 - y0 - dy) * UI_W * 4);
     if (o != 2) { int n = app_toast(); for (y = 0; y < n; y++) memcpy(out + y * UI_W + TOAST_X, canvas + (y + TOAST_H - n) * UI_W + TOAST_X, TOAST_W * 4); }
+    if (o != 2) { const Rect *s; int n = app_subs(&s, &dy); for (; n > 0; n--, s++) for (y = 0; y < s->h; y++) memcpy(out + (y + s->y + dy) * UI_W + s->x, canvas + (y + s->y) * UI_W + s->x, s->w * 4); }
     for (x = 0; x < UI_W * UI_H; x++) { rgb[x * 3] = out[x] >> 16; rgb[x * 3 + 1] = out[x] >> 8; rgb[x * 3 + 2] = out[x]; }
     stbi_write_png(n, UI_W, UI_H, 3, rgb, UI_W * 3); printf("  shot %s\n", n);
 }
@@ -106,7 +108,7 @@ static void film(const char *arg, unsigned button)
 }
 int main(int c, char **v)
 {
-    int i; static const struct { char k; unsigned b; } km[] = { {'u',K_UP},{'d',K_DOWN},{'l',K_LEFT},{'r',K_RIGHT},{'x',K_OK},{'o',K_BACK},{'s',K_SQUARE},{'e',K_SELECT},{'1',K_L1},{'2',K_R1},{'3',K_L2},{'4',K_R2},{'t',K_TRI} };
+    int i; static const struct { char k; unsigned b; } km[] = { {'u',K_UP},{'d',K_DOWN},{'l',K_LEFT},{'r',K_RIGHT},{'x',K_OK},{'o',K_BACK},{'s',K_SQUARE},{'e',K_SELECT},{'1',K_L1},{'2',K_R1},{'3',K_L2},{'4',K_R2},{'t',K_TRI}, {'a',K_START} };
     setvbuf(stdout, 0, _IOLBF, 0);
     net_init(); player_init(); sounds_init(); audio_out_start(); app_init();
     for (i = 1; i < c; i++) {
@@ -114,6 +116,7 @@ int main(int c, char **v)
         else if (!strncmp(v[i], "wait:", 5)) run(atof(v[i] + 5));
         else if (!strncmp(v[i], "shot:", 5)) { run(.05); shot(v[i] + 5); }
         else if (!strncmp(v[i], "film:", 5)) { unsigned b = 0; size_t j; for (j = 0; j < sizeof km / sizeof *km; j++) if (km[j].k == v[i][strlen(v[i]) - 1]) b = km[j].b; film(v[i] + 5, b); }
+        else if (!strcmp(v[i], "memory")) { int used, heap; plat_memory(&used, &heap); printf("  memory: %d kB used\n", used); }
         else if (!strcmp(v[i], "idle")) { run(1); drawn = 0; run(2); printf("  idle: %d pictures drawn in 2 s\n", drawn); }
         else if (!strncmp(v[i], "damage:", 7)) damage(v[i] + 7);
         else if (!strcmp(v[i], "info")) { PlayerInfo p; player_info(&p); printf("  state %d pos %.2f/%.2f shown %d skipped %d fps %.1f [%s] [%s] vq %dk aq %dms loud %.1f msg '%s'\n", p.state, p.pos / 1e6, p.dur / 1e6, p.shown, p.dropped, p.fps, p.video, p.audio, p.vq, p.aq, energy, p.msg); energy = 0; }

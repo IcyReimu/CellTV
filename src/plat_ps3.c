@@ -248,6 +248,7 @@ static void present(Frame *f)
         black(0, p.y, p.x, p.h); black(p.x + p.w, p.y, dw - p.x - p.w, p.h);
         if (o == 1) { int a = (y0 + dy) * h / UI_H & ~1; blit(c, cp, 0, y0, UI_W, UI_H - y0 - dy, x, y + a, w, h - a); }
         if ((n = app_toast()) > 1) blit(c, cp, TOAST_X, TOAST_H - n, TOAST_W, n, x + TOAST_X * w / UI_W, y, TOAST_W * w / UI_W, n * h / UI_H);
+        { const Rect *s; for (n = app_subs(&s, &dy); n > 0; n--, s++) { int l = s->x * w / UI_W, t = (s->y + dy) * h / UI_H; blit(c, cp, s->x, s->y, s->w, s->h, x + l, y + t, (s->x + s->w) * w / UI_W - l, (s->y + dy + s->h) * h / UI_H - t); } }
     }
 
     if (!first) while (gcmGetFlipStatus()) sysUsleep(200);

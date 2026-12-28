@@ -342,6 +342,18 @@ static int unpack(Zip *z, Sink sink, void *ctx)
     return flush(z, sink, ctx);
 }
 
+typedef struct { uint8_t *at; int left, n; } Fill;
+static int fill(void *ctx, const uint8_t *p, int n) { Fill *f = ctx; if (n > f->left) return -1; memcpy(f->at, p, n); f->at += n; f->left -= n; f->n += n; return 0; }
+int unzip(const uint8_t *d, int n, uint8_t *out, int size)
+{
+    Zip *z = malloc(sizeof *z); Fill f = { out, size, 0 }; int r;
+    if (!z) return -1;
+    z->in = d; z->end = z->next = z->eof = d + n;
+    r = unpack(z, fill, &f);
+    free(z);
+    return r ? -1 : f.n;
+}
+
 /* ---- PNG ---- */
 typedef struct {
     Grid *g; volatile int *stop;

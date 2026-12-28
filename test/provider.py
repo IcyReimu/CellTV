@@ -81,7 +81,6 @@ if DEMO:
     LIVE = [{'name': n, 'category_id': str(i)} for i, g in enumerate(DEMO_GROUPS) for n in DEMO_GROUPS[g]]
     LIVE = [dict(c, num=i + 1, stream_id=300 + i, stream_icon=f'http://127.0.0.1:8099/icon/{i}.png') for i, c in enumerate(LIVE)]
     FILM = 'The Long Way Up (2019)'
-    EPG = ['How bridges stay up', 'The quiet valley']
 else:
     LIVE_CATS = cats(['News', 'Sport ⚽', 'Documentaries', 'Kids & Family', 'Música'])
     LIVE_CATS += [{'category_id': str(i), 'category_name': f'Region {i}'} for i in range(10, 40)]
@@ -98,7 +97,6 @@ else:
               'category_ids': [i % 40], 'custom_sid': '', 'tv_archive': 0, 'direct_source': '', 'tv_archive_duration': 0,
               'thumbnail': ''} for i in range(200, 30200)]
     FILM = 'A Test Film (2024)'
-    EPG = ['Evening News', 'Wetter für morgen']
 
 MOVIES = [{'num': 1, 'name': FILM, 'stream_id': 900, 'category_id': 7, 'container_extension': 'mp4'}]
 SERIES = [{'num': 1, 'name': 'A Test Series', 'series_id': 55, 'category_id': '8'}]
@@ -123,8 +121,17 @@ API = {
     'get_series_categories': [{'category_id': '8', 'category_name': 'Comedy'}],
     'get_series': SERIES,
     'get_series_info': {'info': {'name': 'x'}, 'episodes': EPISODES},
-    'get_short_epg': {'epg_listings': [{'title': b64(EPG[0]), 'start': '2026-12-23 18:00:00'}, {'title': b64(EPG[1]), 'start': 'x'}]},
 }
+# The guide: 24 programmes a day. Some channels have none, some send plain text, some never more than four at once.
+SHOWS = ['How bridges stay up', 'The quiet valley', 'Evening news', 'Weather for tomorrow', 'A year on the river', 'Kitchen without a recipe', 'Wetter für morgen', 'Night trains', 'The last lighthouse keeper of the northern islands and his brother']
+def guide(n, limit):
+    now = int(time.time()); hour = now // 3600 * 3600; text = (lambda t: t) if n % 7 == 4 else b64
+    if n % 7 == 3: return {'epg_listings': []}
+    if limit and n % 7 == 5: limit = 4
+    first, last = (0, limit) if limit else (-168, 168) if '--ahead' in sys.argv else (-48, 40)
+    if limit and '--ahead' in sys.argv: first, last = 1, 5     # a server whose clock is ahead
+    return {'epg_listings': [{'id': str(i), 'title': text(SHOWS[(hour // 3600 + i + n) % len(SHOWS)]), 'lang': 'en', 'start_timestamp': str(hour + i * 3600), 'stop_timestamp': str(hour + i * 3600 + 3600),
+        'description': text('' if i % 5 == 4 else 'Programme %d of this channel. ' % i + 'A calm look at things that usually go unnoticed.\nWith people who know them well. ' * (1 + i % 3 * 4)), 'now_playing': int(i == 0)} for i in range(first, last)]}
 READY = {id(o): json.dumps(o).encode() for o in API.values()}     # so that tests do not measure this script
 # ---- free channels: name, address ----
 FREE = [('Forwarded', '/go/relinker.htm?cont=1&output=7'), ('Forwarded, several versions', '/go/relinker.htm?cont=2'), ('Several versions', '/cdn/apart/master.m3u8'),
@@ -280,6 +287,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if p == '/player_api.php':
                 if q.get('password') != PASSWORD: return self.json({'user_info': {'auth': 0}})
+                if q.get('action') in ('get_short_epg', 'get_simple_data_table'): return self.send(json.dumps(guide(int(q['stream_id']), int(q.get('limit', 4)) if q['action'] == 'get_short_epg' else 0)).encode(), 'application/json')
                 if q.get('action') in API: return self.json(API[q.get('action')])
             elif p == '/get.php': return self.empty(884)
             elif p.startswith('/icon/'): return self.icon(int(p[6:].split('.')[0]))

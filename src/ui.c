@@ -204,13 +204,14 @@ void ui_round(int x, int y, int w, int h, int r, uint32_t c)
  * They are written into texts as the private characters I_CROSS and so on, so that they take part in
  * measuring, wrapping and shortening like any letter. Drawn from formulas, once per size. */
 #define ICON0 0xE000
-enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_UD, G_LR, G_SHAPE, G_WIDTH, G_HEIGHT, G_SOUND, NICON };
+enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_UD, G_LR, G_SHAPE, G_WIDTH, G_HEIGHT, G_SOUND, G_SUBS, G_START, NICON };
+#define IS_SYMBOL(k) ((k) >= G_SHAPE && (k) <= G_SUBS)
 typedef struct { int size, w, h; unsigned char *body, *mark; } Icon;      /* two layers, each with its colour; symbols have no body */
 static Icon icons[NICON][4];
 /* like the real buttons, these are dark in every theme */
 #define BODYCOL 0x2C3243
 #define KEYCOL  0xE8EAF0
-static const uint32_t markcol[NICON] = { 0x8EAAF7, 0xF0707C, 0xE58FD0, 0x4FD0A8, KEYCOL, KEYCOL, KEYCOL, KEYCOL, KEYCOL, KEYCOL, KEYCOL };
+static const uint32_t markcol[NICON] = { 0x8EAAF7, 0xF0707C, 0xE58FD0, 0x4FD0A8, KEYCOL, KEYCOL, KEYCOL, KEYCOL, KEYCOL, KEYCOL, KEYCOL, [G_START] = KEYCOL };
 
 static float seg(float x, float y, float ax, float ay, float bx, float by)
 {
@@ -249,6 +250,9 @@ static float symbol(int k, float x, float y, float s)
         r = sqrtf(x * x + y * y); b = fabsf(r - s * .14f); r = fabsf(r - s * .27f); b = (b < r ? b : r) - lw;      /* waves */
         r = (w - x) * .707f; b = b > r ? b : r;                                                  /* only to the right */
         a = a < b ? a : b;
+    } else if (k == G_SUBS) {
+        a = seg(x, y, -.4f * s, .06f * s, -.1f * s, .06f * s); b = seg(x, y, .1f * s, .06f * s, .4f * s, .06f * s); a = a < b ? a : b;
+        b = seg(x, y, -.28f * s, .22f * s, .28f * s, .22f * s); a = (a < b ? a : b) - lw * 1.2f;
     } else {
         if (k == G_SHAPE) { a = arrow(x, y, -.13f * s, -.085f * s, -.5f * s, -.28f * s, .1f * s); b = arrow(x, y, .13f * s, .085f * s, .5f * s, .28f * s, .1f * s); }
         else if (k == G_WIDTH) { a = arrow(x, y, -.14f * s, 0, -.52f * s, 0, .12f * s); b = arrow(x, y, .14f * s, 0, .52f * s, 0, .12f * s); }
@@ -260,21 +264,21 @@ static float symbol(int k, float x, float y, float s)
 
 static Icon *icon(int k, int text)
 {
-    static const char *const label[NICON] = { 0, 0, 0, 0, "L1", "R1", "L2", "R2", "SELECT" };
-    int i, x, y, size = k >= G_SHAPE ? text * 14 / 9 : text * 4 / 3;
+    static const char *const label[NICON] = { 0, 0, 0, 0, "L1", "R1", "L2", "R2", "SELECT", [G_START] = "START" };
+    int i, x, y, size = IS_SYMBOL(k) ? text * 14 / 9 : text * 4 / 3;
     Icon *c = NULL;
     for (i = 0; i < 4; i++) if (icons[k][i].size == size) return &icons[k][i];
     for (i = 0; i < 3 && icons[k][i].size; i++) ;
     c = &icons[k][i];
     free(c->body); free(c->mark);
     c->size = size; c->h = size | 1; c->w = size | 1;
-    if (k >= G_SHAPE) c->w = size * 3 / 2 | 1;
+    if (IS_SYMBOL(k)) c->w = size * 3 / 2 | 1;
     if (label[k]) c->w = ui_text_w(size * (k >= G_SEL ? 48 : 60) / 100, label[k]) + size / 2;
     c->body = calloc(1, c->w * c->h); c->mark = calloc(1, c->w * c->h);
     if (!c->body || !c->mark) { c->w = c->h = 0; return c; }
     for (y = 0; y < c->h; y++) for (x = 0; x < c->w; x++) {
         float px = x + .5f - c->w * .5f, py = y + .5f - c->h * .5f, r = size * .5f, q = size * .235f, lw = size * .05f, b, m = 9;
-        if (k >= G_SHAPE) { b = 9; m = symbol(k, px, py, size); }
+        if (IS_SYMBOL(k)) { b = 9; m = symbol(k, px, py, size); }
         else if (k <= G_TRI) b = sqrtf(px * px + py * py) - r;
         else if (label[k]) b = rbox(px, py, c->w * .5f, r * (k >= G_SEL ? .72f : .8f), size * .22f);
         else { float v = rbox(px, py, size * .19f, r, size * .1f), h = rbox(px, py, r, size * .19f, size * .1f); b = v < h ? v : h; }
@@ -305,7 +309,7 @@ static float icon_adv(int cp, int size) { return icon(cp - ICON0, size)->w + siz
 
 static void icon_draw(int cp, int x, int y, int size, uint32_t text)       /* y = top of the text line */
 {
-    Icon *c = icon(cp - ICON0, size); int i, j, k = cp - ICON0; uint32_t mc = k >= G_SHAPE ? text : markcol[k], bc = BODYCOL;
+    Icon *c = icon(cp - ICON0, size); int i, j, k = cp - ICON0; uint32_t mc = IS_SYMBOL(k) ? text : markcol[k], bc = BODYCOL;
     if ((k == G_LR || k == G_UD) && (C_BG & 255) > 128) { mc = BODYCOL; bc = 0xAAB3C8; }       /* its lit arms would be white on white */
     x += OX; y += OY + (int)(size * .47f + .5f) - c->h / 2;
     for (j = 0; j < c->h; j++) for (i = 0; i < c->w; i++) {

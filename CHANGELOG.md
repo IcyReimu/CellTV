@@ -1,5 +1,16 @@
 # Changes
 
+## 0.6.0
+
+Search, subtitles, a TV guide, and a list of what you viewed recently.
+
+- **Search:** Triangle finds channels, movies and series by name.
+- **TV guide:** the lists show what is on now and next on the channel you stop on. Start opens its schedule, also while
+  watching. Needs an Xtream Codes login.
+- **Subtitles** for movies and series, under R2 while watching. Only text subtitles that are inside the file.
+- **Recently viewed:** the last 50 channels, movies and series you watched, for each playlist. Triangle removes one, R2
+  clears all.
+
 ## 0.5.0
 
 Save several playlists and providers and switch between them. Settings are sorted into pages.

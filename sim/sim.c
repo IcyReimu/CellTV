@@ -253,7 +253,7 @@ static u64 dflt(u64 a, u64 b, u64 c, u64 d) { return 0; }
 #define U4(n) static u64 u##n(void) { if (!told[n]) { told[n] = 1; if (trace) say("not simulated: %s", unk[n]); } return 0; }
 static void *play(void *x)
 {
-    int i; static const struct { char c; u32 b; } k[] = { {'u',0x10},{'d',0x40},{'l',0x80},{'r',0x20},{'e',1},{'x',0x4000},{'o',0x2000},{'s',0x8000},{'1',0x400},{'2',0x800},{'3',0x100},{'4',0x200},{'t',0x1000} };
+    int i; static const struct { char c; u32 b; } k[] = { {'u',0x10},{'d',0x40},{'l',0x80},{'r',0x20},{'e',1},{'x',0x4000},{'o',0x2000},{'s',0x8000},{'1',0x400},{'2',0x800},{'3',0x100},{'4',0x200},{'t',0x1000},{'a',8} };
     for (i = 0; i < nscr; i++) {
         char *s = script[i];
         if (!strncmp(s, "text:", 5)) typed[ntyped++] = s + 5;

@@ -21,6 +21,10 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 ## Features
 
 - Xtream Codes logins (live TV, films, series, now/next) and M3U playlists
+- What is on now and next, and a guide for each channel
+- Search for channels, movies and series
+- Subtitles for movies and series
+- Recently viewed channels, movies and series
 - Several saved playlists and providers to switch between, each with its own favourites
 - Categories, resuming films, and very large channel lists
 - Aspect ratio, screen size and sound delay controls
@@ -64,7 +68,10 @@ Your logins are stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/
 - Video: H.264 up to 1080p and MPEG-2. **No HEVC (H.265), 4K or 10-bit**, which the PS3 cannot decode. DRM-protected
   channels do not play.
 - Sound: AAC, MP2, MP3, AC-3 and E-AC-3, played in stereo.
-- No TV guide, recording, catch-up, subtitles or audio track choice *yet*.
+- Subtitles: the ones inside a file, if they are text (SRT, SSA/ASS, WebVTT and MP4 text). Not those made of pictures, as
+  on Blu-rays and DVDs.
+- Guide: one channel at a time, and only with an Xtream Codes login.
+- No recording, catch-up or audio track choice *yet*.
 
 ## Buttons
 
@@ -73,12 +80,13 @@ Your logins are stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/
 | Cross | Open, play | Pause a film; show or hide the bar on live TV; retry after an error |
 | Circle | Back | Stop |
 | Square | Favourite | Favourite |
-| Triangle | | Hide or show the bar |
+| Triangle | Search; remove from Recently viewed | Hide or show the bar |
 | Up / Down | Move | Change channel |
 | Left / Right | Switch column | Back 10 s, forward 30 s in a film |
 | L1 / R1 | Page | Change channel; 5 minutes in a film |
 | L2 | | Next aspect ratio |
-| R2 | | Picture size and sound delay |
+| R2 | Clear all of Recently viewed | Picture size, sound delay and subtitles |
+| Start | Guide | Guide; pause a film |
 | Select | Settings | Technical details |
 
 ## Reporting bugs

@@ -55,6 +55,8 @@ static struct {
     /* pictures */
     Frame f[NFRAMES]; Frame *cur, *prev;
     int64_t last_shown; int shown, dropped; int64_t fps_t; int fps_n; float fps;
+    /* subtitles: of all languages if they lie between the pictures anyway, otherwise only of the chosen one */
+    SubTrack sub[SUBS_MAX]; int sub_stream[SUBS_MAX], nsub, sub_pics, sub_on, sub_all, sub_req; char sub_lang[16];
 } P;
 
 /* ---- FFmpeg's network, see libavformat/celltvproto.c ---- */
@@ -670,6 +672,16 @@ out:
     return f;
 }
 
+static int sub_kind(int codec)
+{
+    switch (codec) {
+    case AV_CODEC_ID_SUBRIP: case AV_CODEC_ID_SRT: case AV_CODEC_ID_TEXT: case AV_CODEC_ID_WEBVTT: return SUB_TEXT;
+    case AV_CODEC_ID_ASS: case AV_CODEC_ID_SSA: return SUB_ASS;
+    case AV_CODEC_ID_MOV_TEXT: return SUB_MOV;
+    }
+    return -1;
+}
+
 static int choose(AVFormatContext *f, int *vi, int *ai, char *verr, size_t vsz)
 {
     int i; long best = -1;
@@ -693,6 +705,29 @@ static int choose(AVFormatContext *f, int *vi, int *ai, char *verr, size_t vsz)
     }
     if (*vi < 0 && *ai < 0) { snprintf(verr, vsz, "No picture or sound found in this stream."); return -1; }
     return 0;
+}
+
+/* Which subtitles there are, and the ones to begin with. */
+static void find_subs(AVFormatContext *f)
+{
+    int i, best = -1;
+    mutex_lock(P.m);
+    P.nsub = P.sub_pics = P.sub_req = 0;
+    for (i = 0; !P.live && i < (int)f->nb_streams; i++) {
+        AVStream *s = f->streams[i]; const AVDictionaryEntry *l, *t; SubTrack *k = &P.sub[P.nsub];
+        if (s->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) continue;
+        if (sub_kind(s->codecpar->codec_id) < 0) { P.sub_pics++; continue; }
+        if (P.nsub == SUBS_MAX) break;
+        l = av_dict_get(s->metadata, "language", NULL, 0); t = av_dict_get(s->metadata, "title", NULL, 0);
+        snprintf(k->lang, sizeof k->lang, "%s", l && l->value[0] ? l->value : "und"); snprintf(k->title, sizeof k->title, "%s", t ? t->value : "");
+        k->forced = (s->disposition & AV_DISPOSITION_FORCED) != 0;
+        if (P.sub_lang[0] && (best < 0 || (P.sub[best].forced && !k->forced)) && (!strcmp(P.sub_lang, "und") || subs_same_language(P.sub_lang, k->lang))) best = P.nsub;
+        P.sub_stream[P.nsub++] = i;
+    }
+    P.sub_on = best; P.sub_all = !strncmp(f->iformat->name, "matroska", 8);
+    mutex_unlock(P.m);
+    for (i = 0; i < P.nsub; i++) f->streams[P.sub_stream[i]]->discard = P.sub_all || i == best ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+    if (P.nsub || P.sub_pics) LOG("subtitles: %d as text, %d as pictures", P.nsub, P.sub_pics);
 }
 
 static int setup(AVFormatContext *f, int vi, int ai, char *err, size_t esz)
@@ -743,6 +778,7 @@ static void run_session(char *url)
     f = P.abort ? NULL : open_input(url, err, sizeof err);
     if (!f || !p) { if (!P.abort) set_state(PL_ERROR, "%s", f ? "Out of memory." : err); goto out; }
     if (choose(f, &vi, &ai, err, sizeof err) || setup(f, vi, ai, err, sizeof err)) { if (!P.abort) { LOG("cannot play: %s", err); set_state(PL_ERROR, "%s", err); } goto out; }
+    find_subs(f);
     mutex_lock(P.m);
     P.t0 = f->start_time == NOPTS ? 0 : f->start_time;
     P.dur = f->duration == NOPTS || P.live ? 0 : f->duration;
@@ -756,10 +792,16 @@ static void run_session(char *url)
 
     while (!P.abort) {
         int r, total, stuck;
+        if (P.sub_req) {                           /* other subtitles, which the file has only been passing by so far */
+            int i;
+            P.sub_req = 0;
+            for (i = 0; i < P.nsub; i++) f->streams[P.sub_stream[i]]->discard = i == P.sub_on ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+        }
         if (P.seek_req) {
             int64_t to;
             mutex_lock(P.m); to = P.seek + P.t0; P.seek_req = 0; mutex_unlock(P.m);
             if (av_seek_frame(f, -1, to, AVSEEK_FLAG_BACKWARD) >= 0) {
+                subs_clear();
                 mutex_lock(P.m);
                 q_clear(&P.a); q_clear(&P.v);
                 P.serial++; P.eof = P.adone = P.vdone = 0; P.playing = 0; P.wpts = to;
@@ -779,6 +821,11 @@ static void run_session(char *url)
             int64_t pts = p->pts == NOPTS ? NOPTS : av_rescale_q(p->pts, s->time_base, AV_TIME_BASE_Q);
             int64_t dts = p->dts == NOPTS ? NOPTS : av_rescale_q(p->dts, s->time_base, AV_TIME_BASE_Q);
             good = now_us(); tries = 0;
+            if (s->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE && pts != NOPTS) {
+                int i;
+                for (i = 0; i < P.nsub; i++) if (P.sub_stream[i] == p->stream_index)
+                    subs_add(i, sub_kind(s->codecpar->codec_id), p->data, p->size, pts, av_rescale_q(p->duration, s->time_base, AV_TIME_BASE_Q));
+            }
             if (o) { mutex_lock(P.m); q_put(v ? &P.v : &P.a, o, pts, dts, P.serial); mutex_unlock(P.m); }
             av_packet_unref(p);
             continue;
@@ -805,10 +852,11 @@ out:
     if (ta) thread_join(ta);
     if (tv) thread_join(tv);
     mutex_lock(P.m);
-    P.has_a = P.has_v = P.playing = 0;
+    P.has_a = P.has_v = P.playing = P.nsub = P.sub_pics = 0; P.sub_on = -1;
     q_clear(&P.a); q_clear(&P.v); P.rd = P.fill = 0;
     { int i; for (i = 0; i < NFRAMES; i++) if (P.f[i].state != 3) P.f[i].state = 0; }
     mutex_unlock(P.m);
+    subs_clear();
     if (P.vd) { vdec_close(P.vd); P.vd = NULL; }
     if (P.bsf) av_bsf_free(&P.bsf);
     if (P.actx) avcodec_free_context(&P.actx);
@@ -842,7 +890,7 @@ static void quiet(void *a, int level, const char *f, va_list v) { }
 
 int player_init(void)
 {
-    P.m = mutex_new();
+    P.m = mutex_new(); P.sub_on = -1; subs_init();
     if (frames_alloc(P.f, NFRAMES)) return -1;
     av_log_set_callback(quiet);         /* a damaged channel causes hundreds of messages a second that nobody sees */
     /* damaged data can ask for absurd amounts; the heap never gives memory back to the system */
@@ -891,13 +939,45 @@ void player_seek(int64_t to)
     mutex_unlock(P.m);
 }
 
+/* where the pictures are, on the clock of the stream; with the lock held */
+static int64_t position(void) { return P.has_a && P.aserial != P.serial ? P.wpts : clock_now(); }
+
+int player_subs(SubTrack *t, int *chosen, int *pictures)
+{
+    int n;
+    mutex_lock(P.m);
+    n = P.nsub; *chosen = P.sub_on; *pictures = P.sub_pics;
+    if (t) memcpy(t, P.sub, n * sizeof *t);
+    mutex_unlock(P.m);
+    return n;
+}
+void player_subs_choose(int i)
+{
+    mutex_lock(P.m);
+    if (i < P.nsub && i != P.sub_on) {
+        P.sub_on = i;
+        /* read again from here: what is loaded already came without them */
+        if (!P.sub_all) { P.sub_req = 1; if (i >= 0 && P.seekable && !P.seek_req) { P.seek = position() - P.t0; if (P.seek < 0) P.seek = 0; P.seek_req = 1; } }
+    }
+    mutex_unlock(P.m);
+}
+void player_subs_language(const char *code) { mutex_lock(P.m); snprintf(P.sub_lang, sizeof P.sub_lang, "%s", code); mutex_unlock(P.m); }
+int player_subs_text(const char **text)
+{
+    int on; int64_t t;
+    mutex_lock(P.m);
+    on = P.active ? P.sub_on : -1; t = on >= 0 ? position() : 0;
+    mutex_unlock(P.m);
+    return subs_at(on, t, text);
+}
+
 void player_info(PlayerInfo *i)
 {
     memset(i, 0, sizeof *i);
     mutex_lock(P.m);
     i->state = P.state; memcpy(i->msg, P.msg, sizeof i->msg);
     i->dur = P.dur; i->paused = P.paused; i->seekable = P.seekable;
-    i->pos = P.seek_req ? P.seek : P.state == PL_PLAYING || P.state == PL_BUFFERING ? (P.has_a && P.aserial != P.serial ? P.wpts : clock_now()) - P.t0 : 0;
+    i->pos = P.seek_req ? P.seek : P.state == PL_PLAYING || P.state == PL_BUFFERING ? position() - P.t0 : 0;
     if (P.state == PL_ENDED) i->pos = P.dur;
     if (i->pos < 0) i->pos = 0;
     if (P.cur && P.vinfo[0]) snprintf(i->video, sizeof i->video, "%.60s %dx%d%s", P.vinfo, P.cur->w, P.cur->h, P.cur->interlaced ? " interlaced" : "");

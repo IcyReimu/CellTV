@@ -348,17 +348,22 @@ static char *slurp(Http *h, size_t *len, size_t max)
     return b;
 }
 
-static int stream(const Source *s, const char *extra, JsonObjCb cb, void *ctx, volatile int *ab, char *err, size_t esz)
+/* Hands out the objects of a list while it arrives. enough: the list lies inside an object, and the rest of it is not
+ * needed once this is set; or NULL. */
+static int stream(const Source *s, const char *extra, JsonObjCb cb, void *ctx, const int *enough, volatile int *ab, char *err, size_t esz)
 {
     char *buf = malloc(PIECE);
     JsonSplit js;
-    int r;
+    int r, begun = !enough;
     Http *h;
     if (!buf) { snprintf(err, esz, "Out of memory."); return -1; }
     h = api(s, extra, ab, err, esz);
     if (!h) { free(buf); return -1; }
     json_split_init(&js, cb, ctx);
-    while ((r = http_read(h, buf, PIECE)) > 0) json_split_feed(&js, buf, r);
+    while (!(enough && *enough) && (r = http_read(h, buf, PIECE)) > 0) {
+        const char *p = begun ? buf : memchr(buf, '[', r);
+        if (p) { begun = 1; json_split_feed(&js, p, buf + r - p); }
+    }
     json_split_free(&js);
     http_close(h); free(buf);
     if (r < 0) { snprintf(err, esz, ab && *ab ? "Cancelled." : "The connection was lost while loading."); return -1; }
@@ -422,9 +427,9 @@ int xtream_load(Catalog *c, const Source *s, int kind, int icons, volatile int *
     x.c = c; x.kind = kind; x.icons = icons; x.prog = prog; x.group = -1;
     root(s, x.root, sizeof x.root);
     snprintf(q, sizeof q, "&action=%s", cats[kind]);
-    if (stream(s, q, on_cat, &x, ab, err, esz)) return -1;
+    if (stream(s, q, on_cat, &x, NULL, ab, err, esz)) return -1;
     snprintf(q, sizeof q, "&action=%s", lists[kind]);
-    if (stream(s, q, on_item, &x, ab, err, esz)) { if (!c->nitems) return -1; err[0] = 0; }
+    if (stream(s, q, on_item, &x, NULL, ab, err, esz)) { if (!c->nitems) return -1; err[0] = 0; }
     cat_done(c, icons);
     return 0;
 }
@@ -464,6 +469,7 @@ int xtream_episodes(Catalog *c, const Source *s, const char *sid, volatile int *
     return 0;
 }
 
+/* ---- the guide ---- */
 static void unb64(const char *s, char *o, size_t osz)
 {
     unsigned v = 0; int bits = 0; size_t n = 0;
@@ -475,28 +481,62 @@ static void unb64(const char *s, char *o, size_t osz)
     }
     o[n] = 0;
 }
-typedef struct { char *out; size_t osz; int k; } NN;
-static void on_epg(void *ctx, const char *o, size_t n)
+
+/* Titles and descriptions come as base64, but some servers leave them as they are. The result is one line. */
+static char *guide_text(JsonVal v, size_t most)
 {
-    NN *x = ctx; char b[600], t[400]; size_t l;
-    if (x->k >= 2 || !json_text(json_get(o, n, "title"), b, sizeof b)) return;
-    unb64(b, t, sizeof t);
-    l = strlen(x->out);
-    snprintf(x->out + l, x->osz - l, "%s%s%s", l ? "   |   " : "", x->k ? "Next: " : "Now: ", t[0] ? t : "No title");
-    x->k++;
+    char b[4096], t[3072], *o = t; const char *p; size_t n = 0;
+    if (!json_text(v, b, sizeof b)) return NULL;
+    n = strlen(b);
+    if (n % 4 == 0 && strspn(b, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == n) unb64(b, t, sizeof t); else snprintf(t, sizeof t, "%s", b);
+    for (p = t; *p; p++) if ((unsigned char)*p > ' ') *o++ = *p; else if (o > t && o[-1] != ' ') *o++ = ' ';
+    while (o > t && o[-1] == ' ') o--;
+    *o = 0; n = o - t;
+    if (n > most) { for (n = most; n > most - 30 && t[n] != ' '; n--) ; while (n && (t[n] & 0xC0) == 0x80) n--; strcpy(t + n, "…"); }
+    return t[0] ? strdup(t) : NULL;
 }
-int xtream_now_next(const Source *s, const char *id, char *out, size_t osz, volatile int *ab)
+#define FAR 43200
+typedef struct { Guide *g; int most, all, far, enough; int64_t now; } GuideJob;
+static void on_programme(void *ctx, const char *o, size_t n)
 {
-    char q[160], err[256]; size_t n; char *b; JsonVal v; NN x = { out, osz, 0 };
-    Http *h;
-    out[0] = 0;
-    snprintf(q, sizeof q, "&action=get_short_epg&stream_id=%s&limit=2", id);
-    h = api(s, q, ab, err, sizeof err);
-    if (!h) return -1;
-    b = slurp(h, &n, 1024 * 1024); http_close(h);
-    if (!b) return -1;
-    v = json_get(b, n, "epg_listings");
-    if (v.p) json_each(v.p, v.n, on_epg, &x);
-    free(b);
+    enum { FROM, TO, NOW, TITLE, TEXT, N };
+    static const JsonKey key[N] = { JSON_KEY("start_timestamp"), JSON_KEY("stop_timestamp"), JSON_KEY("now_playing"), JSON_KEY("title"), JSON_KEY("description") };
+    GuideJob *x = ctx; Guide *g = x->g; Programme p, *q; JsonVal v[N];
+    if (x->enough) return;
+    json_pick(o, n, key, v, N);
+    memset(&p, 0, sizeof p); p.from = json_num(v[FROM], 0); p.to = json_num(v[TO], 0);
+    if (x->all) {                      /* the whole table begins days ago */
+        if (p.from > x->now + FAR || p.to < x->now - FAR) { if (!g->n) x->far = 1; } else x->far = 0;
+        if (x->far && json_num(v[NOW], 0) == 1) { guide_free(g); x->far = 0; }      /* the console's clock is wrong: go by the server's */
+        else if (!g->n && p.to <= x->now) return;
+    }
+    if (g->n >= x->most) return;       /* the one that is on now may still come */
+    if (g->n && p.from && p.from < g->p[g->n - 1].to) p.from = g->p[g->n - 1].to;
+    if (p.from && p.to <= p.from) return;              /* listed twice */
+    if (g->n % 16 == 0) { q = realloc(g->p, (g->n + 16) * sizeof *q); if (!q) return; g->p = q; }
+    p.title = guide_text(v[TITLE], 200); if (x->most > 12) p.text = guide_text(v[TEXT], 420);       /* only the screen of its own shows it */
+    g->p[g->n++] = p; x->enough = g->n == x->most && !x->far;
+}
+void guide_free(Guide *g) { while (g->n) { free(g->p[--g->n].title); free(g->p[g->n].text); } free(g->p); g->p = NULL; }
+
+/* Does it begin with what is on now? Also yes if the console's clock is too far off to tell. */
+static int has_now(const Guide *g, int64_t now) { return g->n && (g->p[0].from <= now || g->p[0].from > now + FAR); }
+
+/* What a channel shows from now on. now: seconds in UTC. There are two ways to ask: for the next few programmes, or for
+ * the whole table. The first is shorter, but some servers never send more than four that way, and some leave out what is
+ * on now, as if their clock were ahead. *table is set if that happened; then it is better to ask for the table at once. */
+int xtream_guide(Guide *g, const Source *s, const char *id, int most, int64_t now, int *table, volatile int *ab, char *err, size_t esz)
+{
+    char q[160]; int bad; GuideJob x = { g, most, *table, 0, 0, now }; Guide first = { 0 };
+    for (;; x.all = 1) {
+        if (x.all) snprintf(q, sizeof q, "&action=get_simple_data_table&stream_id=%s", id); else snprintf(q, sizeof q, "&action=get_short_epg&stream_id=%s&limit=%d", id, most);
+        x.far = x.enough = 0; bad = stream(s, q, on_programme, &x, &x.enough, ab, err, esz);
+        if (bad && !g->n) { *g = first; return first.n ? 0 : -1; }
+        if (x.all) break;
+        if (has_now(g, now) && (most <= 4 || g->n > 4)) return 0;
+        first = *g; memset(g, 0, sizeof *g);
+    }
+    if (has_now(g, now) > has_now(&first, now)) *table = 1;
+    if (*table || (has_now(g, now) == has_now(&first, now) && g->n > first.n)) guide_free(&first); else { guide_free(g); *g = first; }
     return 0;
 }

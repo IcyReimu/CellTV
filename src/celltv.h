@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.5.0"
+#define APP_VERSION "0.6.0"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -124,7 +124,10 @@ int   m3u_to_xtream(const Source *s, Source *x);
 int   xtream_login(const Source *s, char *info, size_t isz, volatile int *abort_flag, char *err, size_t esz);
 int   xtream_load(Catalog *c, const Source *s, int kind, int icons, volatile int *abort_flag, volatile int *progress, char *err, size_t esz);
 int   xtream_episodes(Catalog *c, const Source *s, const char *series_id, volatile int *abort_flag, char *err, size_t esz);
-int   xtream_now_next(const Source *s, const char *stream_id, char *out, size_t osz, volatile int *abort_flag);
+typedef struct { int64_t from, to; char *title, *text; } Programme;       /* seconds in UTC, 0 if unknown; texts may be NULL */
+typedef struct { Programme *p; int n; } Guide;
+void  guide_free(Guide *g);
+int   xtream_guide(Guide *g, const Source *s, const char *stream_id, int most, int64_t now, int *table, volatile int *abort_flag, char *err, size_t esz);
 
 /* ---- update.c ---- */
 enum { UP_NONE, UP_CHECKING, UP_CURRENT, UP_AVAILABLE, UP_LOADING, UP_DONE, UP_FAILED };
@@ -142,6 +145,7 @@ Shrinker *shrinker_new(void);
 /* PNG, JPEG, WebP or GIF to a finished tile (ARGB, with round corners). file must be followed by 64 zero
  * bytes. Returns 0 if it is no usable picture, or if *stop was set meanwhile. */
 int   shrink_icon(Shrinker *s, const uint8_t *file, int n, uint32_t *tile, volatile int *stop);
+int   unzip(const uint8_t *d, int n, uint8_t *out, int size);        /* zlib; returns the length, or -1 */
 void  blank_icon(uint32_t *tile, int light);  /* for channels without an icon, or while it is not here yet */
 
 /* ---- icons.c: channel icons. All of it is for the main thread and returns at once. ---- */
@@ -175,6 +179,8 @@ typedef struct {
     int state; char msg[256]; int64_t pos, dur; int paused, seekable;
     char video[96], audio[96]; int dropped, shown, vq, aq; float fps;
 } PlayerInfo;
+typedef struct { char lang[16], title[64]; int forced; } SubTrack;
+#define SUBS_MAX 32                /* languages of one file */
 int   player_init(void);
 void  player_play(const char *spec, int live, int64_t start_us);
 void  player_stop(void);
@@ -184,6 +190,27 @@ void  player_info(PlayerInfo *i);
 void  player_pause(int on);
 void  player_seek(int64_t to_us);
 void  player_delay(int ms);        /* how much later the sound comes; less than 0: earlier */
+/* Subtitles, only for files. Returns how many there are; chosen: which one is on, or -1; pictures: how many
+ * more consist of pictures, which cannot be shown. t may be NULL. */
+int   player_subs(SubTrack *t, int *chosen, int *pictures);
+void  player_subs_choose(int i);   /* -1: off */
+void  player_subs_language(const char *code);         /* for the files from now on; "": off, "und": any */
+int   player_subs_text(const char **text);            /* what to show now; returns 1 if it has changed */
+
+/* ---- subs.c: the lines of the subtitles ---- */
+enum { SUB_TEXT, SUB_ASS, SUB_MOV };
+void  subs_init(void);
+void  subs_clear(void);
+void  subs_add(int track, int kind, const uint8_t *d, int n, int64_t from, int64_t dur);
+int   subs_at(int track, int64_t t, const char **text);
+int   subs_same_language(const char *a, const char *b);
+const char *subs_language(const char *code);
+
+/* ---- search.c ---- */
+#define SEARCH_WORDS 8
+typedef struct { char text[128]; const char *word[SEARCH_WORDS]; int n; } Search;
+int   search_begin(Search *q, const char *text);
+int   search_match(const Search *q, const char *name);
 /* called by the audio output thread */
 void  player_audio_pull(float *stereo, int frames);      /* with the sounds of the menu */
 int   audio_out_start(void);
@@ -249,6 +276,8 @@ void  ui_spinner(int cx, int cy, int r, uint32_t c, float phase);
 #define I_WIDTH  "\xEE\x80\x8C"
 #define I_HEIGHT "\xEE\x80\x8D"
 #define I_SOUND  "\xEE\x80\x8E"
+#define I_SUBS   "\xEE\x80\x8F"
+#define I_START  "\xEE\x80\x90"
 /* the colours, which depend on the theme and the accent */
 enum { P_BG, P_SURFACE, P_PANEL, P_LINE, P_TEXT, P_DIM, P_ACCENT, P_ACCDIM, P_ACCTEXT, P_ERROR, NPAL };
 extern uint32_t ui_pal[NPAL];
@@ -286,6 +315,9 @@ float app_shape(void);                       /* the same, unless the user knows 
 #define TOAST_W 640
 #define TOAST_H 96
 int   app_toast(void);
+/* The subtitles: boxes on the canvas that go on top of the picture, each moved down by *down. Returns how many. */
+typedef struct { int x, y, w, h; } Rect;        /* x: a multiple of 16 */
+int   app_subs(const Rect **box, int *down);
 /* Where a picture goes in an area of sw x sh that has this shape, and which part of it can be seen. */
 typedef struct { int x, y, w, h, fx, fy, fw, fh; } Place;       /* on the screen, and in the picture */
 void  app_place(const Frame *f, int sw, int sh, float shape, Place *p);
