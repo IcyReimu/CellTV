@@ -95,3 +95,7 @@ Your login is stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/US
 
 GNU General Public License, version 3 or later. No warranty. Not affiliated with OpenTV or Sony.
 Screenshots show invented channels.
+
+---
+
+Brewology forum: icyreimu
