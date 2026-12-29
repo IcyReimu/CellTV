@@ -21,11 +21,11 @@ B       := $(BUILDDIR)
 FLAGS   := -O2 -Wall -Wno-format-truncation -mcpu=cell $(MACHDEP) -fno-strict-aliasing -D_GNU_SOURCE \
            -DAPPID_STR='"$(APPID)"' -DUPDATE_REPO='"$(UPDATE_REPO)"' -DMBEDTLS_CONFIG_FILE='"mbedtls_celltv.h"' -Isrc -I$(MBEDTLS)/include -I$(FFMPEG)/include $(LIBPSL1GHT_INC)
 SRC     := $(wildcard src/*.c)
-OBJ     := $(SRC:src/%.c=$(B)/%.o) $(B)/cacert_pem.o $(B)/font_ttf.o $(B)/bar_v_shader.o $(B)/bar_f_shader.o
+OBJ     := $(SRC:src/%.c=$(B)/%.o) $(B)/cacert_pem.o $(B)/font_ttf.o
 TLSOBJ  := $(patsubst $(MBEDTLS)/library/%.c,$(B)/tls/%.o,$(wildcard $(MBEDTLS)/library/*.c))
 LIBS    := -L$(FFMPEG)/lib -lavformat -lavcodec -lavutil -lvdec -lnet -lsysmodule -lrsx -lgcm_sys -laudio -lio -lsysutil -lrt -llv2 -lm
 
-.PHONY: all clean extra release
+.PHONY: all clean extra release shaders
 .SECONDARY:
 all: extra $(B)/celltv.pkg
 release: all
@@ -42,11 +42,12 @@ $(B)/cacert_pem.c: data/cacert.pem | $(B)/tls
 	$(call embed,cacert_pem)
 $(B)/font_ttf.c: data/font.ttf | $(B)/tls
 	$(call embed,font_ttf)
-# the two little programs for the graphics chip
-$(B)/bar.%po: src/bar.%cg | $(B)/tls
-	rsx-cgc -quiet -profile rsx_$*p -bin -o $@ $<
-$(B)/bar_%_shader.c: $(B)/bar.%po
-	$(call embed,bar_$*_shader)
+# The two little programs for the graphics chip. The result is kept in src/, because rsx-cgc does not run on every
+# system: use "make shaders" after changing one of them.
+shaders: | $(B)/tls
+	for p in v f; do rsx-cgc -quiet -profile rsx_$${p}p -bin -o $(B)/bar.$${p}po src/bar.$${p}cg && { \
+	  echo "/* made from bar.$${p}cg by \"make shaders\" */"; echo "const unsigned char bar_$${p}_shader[] __attribute__((aligned(16))) = {"; \
+	  od -v -An -tx1 $(B)/bar.$${p}po | sed 's/ \([0-9a-f][0-9a-f]\)/0x\1,/g'; echo "};"; } > src/bar_$$p.c || exit 1; done
 $(B)/%.o: $(B)/%.c
 	$(CC) $(FLAGS) -c $< -o $@
 $(B)/tls:
