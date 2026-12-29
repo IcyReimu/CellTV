@@ -75,7 +75,16 @@ static void shot(const char *n)
     int x, y, y0 = 0, y1 = UI_H, dy = 0, o = app_overlay(&y0, &dy);
     memset(out, 0, sizeof out);
     if (cur && o != 2) { Place p; int half = cur->interlaced && cur->h > 400; app_place(cur, UI_W, UI_H, app_shape(), &p); for (y = 0; y < p.h; y++) for (x = 0; x < p.w; x++) out[(y + p.y) * UI_W + x + p.x] = cur->pix[((y * p.fh / p.h + p.fy) << half) * (cur->stride / 4) + x * p.fw / p.w + p.fx]; }
-    if (o == 2) memcpy(out, canvas, sizeof out); else if (o == 1) memcpy(out + (y0 + dy) * UI_W, canvas + y0 * UI_W, (y1 - y0 - dy) * UI_W * 4);
+    if (o == 2) memcpy(out, canvas, sizeof out); else if (o == 1) {
+        float solid = app_bar_solid(); uint32_t *d = out + (y0 + dy) * UI_W, *s = canvas + y0 * UI_W; int i, n = (y1 - y0 - dy) * UI_W, k;
+        for (i = 0; i < n; i++) {               /* see bar.fcg */
+            float a = 0, r = 0; uint32_t v = 0;
+            for (k = 0; k < 24; k += 8) { r = ((int)(s[i] >> k & 255) - (int)(C_SURFACE >> k & 255)) / 255.f; a += r * r * 16; }
+            a += solid + 1 - (s[i] >> 24) / 255.f; if (a > 1) a = 1;
+            for (k = 0; k < 24; k += 8) v |= (uint32_t)((s[i] >> k & 255) * a + (d[i] >> k & 255) * (1 - a) + .5f) << k;
+            d[i] = v;
+        }
+    }
     if (o != 2) { int n = app_toast(); for (y = 0; y < n; y++) memcpy(out + y * UI_W + TOAST_X, canvas + (y + TOAST_H - n) * UI_W + TOAST_X, TOAST_W * 4); }
     if (o != 2) { const Rect *s; int n = app_subs(&s, &dy); for (; n > 0; n--, s++) for (y = 0; y < s->h; y++) memcpy(out + (y + s->y + dy) * UI_W + s->x, canvas + (y + s->y) * UI_W + s->x, s->w * 4); }
     for (x = 0; x < UI_W * UI_H; x++) { rgb[x * 3] = out[x] >> 16; rgb[x * 3 + 1] = out[x] >> 8; rgb[x * 3 + 2] = out[x]; }

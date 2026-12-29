@@ -13,7 +13,8 @@ static const struct { int ms; float peak; Tone t[2]; } def[SND_COUNT] = {
     [SND_ENTER] = { 340, .17f, { { 440,    75, 1, 30 }, { 660, 55, .15f, 34 } } },
     [SND_BACK]  = { 260, .16f, { { 293.7f, 55, 1, 14 }, { 440, 35, .15f, 18 } } } };
 static struct { float *s; int n; } snd[SND_COUNT];
-static struct { const float *s; int n; } voice[VOICES];      /* what is left to play */
+static struct { const float *s; int n; float gain; } voice[VOICES];      /* what is left to play */
+static float loud = 1;
 static int turn; static volatile int active; static Mutex *lock;
 
 static float ramp(float x) { return x >= 1 ? 1 : .5f - .5f * cosf(PI * x); }
@@ -35,13 +36,14 @@ void sounds_init(void)
     }
 }
 
+void sounds_volume(float gain) { loud = gain; }
 void sounds_play(int which)
 {
     static int64_t last; int64_t t = now_us();
-    if (!snd[which].s) return;
+    if (!snd[which].s || loud <= 0) return;
     if (which == SND_MOVE) { if (t - last < 100000) return; last = t; }      /* no buzzing while a button is held */
     mutex_lock(lock);
-    voice[turn].s = snd[which].s; voice[turn].n = snd[which].n; turn = (turn + 1) % VOICES; active = 1;
+    voice[turn].s = snd[which].s; voice[turn].n = snd[which].n; voice[turn].gain = loud; turn = (turn + 1) % VOICES; active = 1;
     mutex_unlock(lock);
 }
 
@@ -52,8 +54,8 @@ void sounds_mix(float *o, int n, int over)
     if (!active) return;
     mutex_lock(lock);
     for (i = 0; i < VOICES; i++) {
-        int m = voice[i].n < n ? voice[i].n : n; const float *s = voice[i].s;
-        for (j = 0; j < m; j++) { float v = over ? s[j] * (n - j) / n : s[j]; o[j * 2] += v; o[j * 2 + 1] += v; }
+        int m = voice[i].n < n ? voice[i].n : n; const float *s = voice[i].s, g = voice[i].gain;
+        for (j = 0; j < m; j++) { float v = over ? g * s[j] * (n - j) / n : g * s[j]; o[j * 2] += v; o[j * 2 + 1] += v; }
         voice[i].s += m; voice[i].n = over ? 0 : voice[i].n - m; left += voice[i].n;
     }
     active = left > 0;

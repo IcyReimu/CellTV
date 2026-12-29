@@ -21,7 +21,7 @@ B       := $(BUILDDIR)
 FLAGS   := -O2 -Wall -Wno-format-truncation -mcpu=cell $(MACHDEP) -fno-strict-aliasing -D_GNU_SOURCE \
            -DAPPID_STR='"$(APPID)"' -DUPDATE_REPO='"$(UPDATE_REPO)"' -DMBEDTLS_CONFIG_FILE='"mbedtls_celltv.h"' -Isrc -I$(MBEDTLS)/include -I$(FFMPEG)/include $(LIBPSL1GHT_INC)
 SRC     := $(wildcard src/*.c)
-OBJ     := $(SRC:src/%.c=$(B)/%.o) $(B)/cacert_pem.o $(B)/font_ttf.o
+OBJ     := $(SRC:src/%.c=$(B)/%.o) $(B)/cacert_pem.o $(B)/font_ttf.o $(B)/bar_v_shader.o $(B)/bar_f_shader.o
 TLSOBJ  := $(patsubst $(MBEDTLS)/library/%.c,$(B)/tls/%.o,$(wildcard $(MBEDTLS)/library/*.c))
 LIBS    := -L$(FFMPEG)/lib -lavformat -lavcodec -lavutil -lvdec -lnet -lsysmodule -lrsx -lgcm_sys -laudio -lio -lsysutil -lrt -llv2 -lm
 
@@ -42,6 +42,11 @@ $(B)/cacert_pem.c: data/cacert.pem | $(B)/tls
 	$(call embed,cacert_pem)
 $(B)/font_ttf.c: data/font.ttf | $(B)/tls
 	$(call embed,font_ttf)
+# the two little programs for the graphics chip
+$(B)/bar.%po: src/bar.%cg | $(B)/tls
+	rsx-cgc -quiet -profile rsx_$*p -bin -o $@ $<
+$(B)/bar_%_shader.c: $(B)/bar.%po
+	$(call embed,bar_$*_shader)
 $(B)/%.o: $(B)/%.c
 	$(CC) $(FLAGS) -c $< -o $@
 $(B)/tls:

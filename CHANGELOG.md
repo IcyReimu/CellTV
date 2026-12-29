@@ -1,5 +1,13 @@
 # Changes
 
+## 0.7.1
+
+A see-through bar, and a volume for the menu's sounds.
+
+- **Transparency:** lets the picture shine through the bar at the bottom while you watch. It is with the picture and sound
+  controls, on R2.
+- **Menu sounds:** these have a volume of their own now, under Settings > Sound.
+
 ## 0.7.0
 
 Volume control, remote controls, and free channels that play through their ad breaks.

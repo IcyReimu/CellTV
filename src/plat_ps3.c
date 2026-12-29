@@ -222,6 +222,67 @@ static void blit(u32 off, u32 pitch, int sx, int sy, int sw, int sh, int dx, int
  * RPCS3, so old pieces of the bar stayed in the black strips beside wide films. */
 static void black(int x, int y, int w, int h) { blit(canvas_off[0], UI_W * 4, 0, UI_H, UI_W, BLACK_H, x, y, w, h); }
 
+/* Puts the bar over the picture so that the picture shines through its background. The copying above cannot do that,
+ * and for the processor it would be a lot of work, but the 3D part of the chip has nothing else to do. */
+static struct { rsxVertexProgram *v; rsxFragmentProgram *f; void *vcode; u32 at; rsxProgramConst *back; } glass;
+extern const unsigned char bar_v_shader[], bar_f_shader[];
+static int glass_init(void)
+{
+    static int tried; void *code, *mem; u32 n;
+    if (tried) return glass.back != NULL;
+    tried = 1;
+    glass.v = (rsxVertexProgram *)bar_v_shader; glass.f = (rsxFragmentProgram *)bar_f_shader;
+    rsxVertexProgramGetUCode(glass.v, &glass.vcode, &n);
+    rsxFragmentProgramGetUCode(glass.f, &code, &n);
+    if (!(mem = rsxMemalign(64, n))) return 0;
+    memcpy(mem, code, n); rsxAddressToOffset(mem, &glass.at);
+    glass.back = rsxFragmentProgramGetConst(glass.f, "back");
+    return glass.back != NULL;
+}
+static void bar_glass(u32 off, int sy, int sh, int dx, int dy, int w, int h, float solid)
+{
+    const float scale[4] = { dw * .5f, dh * -.5f, .5f, 0 }, move[4] = { dw * .5f, dh * .5f, .5f, 0 };
+    const float x0 = dx * 2.f / dw - 1, x1 = (dx + w) * 2.f / dw - 1, y0 = 1 - dy * 2.f / dh, y1 = 1 - (dy + h) * 2.f / dh, t0 = sy / (float)UI_H, t1 = (sy + sh) / (float)UI_H;
+    const float corner[4][4] = { { x0, y0, 0, 1 }, { x1, y0, 0, 1 }, { x1, y1, 0, 1 }, { x0, y1, 0, 1 } }, tex[4][2] = { { 0, t0 }, { 1, t0 }, { 1, t1 }, { 0, t1 } };
+    uint32_t c = C_SURFACE; const float back[4] = { (c >> 16 & 255) / 255.f, (c >> 8 & 255) / 255.f, (c & 255) / 255.f, solid };
+    gcmSurface s; gcmTexture t; int i;
+    memset(&s, 0, sizeof s); memset(&t, 0, sizeof t);
+    s.type = GCM_SURFACE_TYPE_LINEAR; s.antiAlias = GCM_SURFACE_CENTER_1; s.colorFormat = GCM_SURFACE_X8R8G8B8; s.colorTarget = GCM_SURFACE_TARGET_0;
+    s.colorOffset[0] = doff[fb]; s.colorPitch[0] = dpitch;
+    for (i = 0; i < GCM_MAX_MRT_COUNT; i++) { s.colorLocation[i] = GCM_LOCATION_RSX; if (i) s.colorPitch[i] = 64; }
+    s.depthFormat = GCM_SURFACE_ZETA_Z16; s.depthLocation = GCM_LOCATION_RSX; s.depthPitch = 64;      /* there is none: it is neither read nor written */
+    s.width = dw; s.height = dh;
+    rsxSetWaitForIdle(ctx);                         /* the picture has to be there first */
+    rsxSetSurface(ctx, &s);
+    /* all of this every time: not everything stays as it was until the next picture */
+    rsxSetViewport(ctx, 0, 0, dw, dh, 0, 1, scale, move); rsxSetScissor(ctx, 0, 0, dw, dh);
+    for (i = 0; i < 8; i++) rsxSetViewportClip(ctx, i, dw, dh);
+    rsxSetColorMask(ctx, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B | GCM_COLOR_MASK_A); rsxSetColorMaskMrt(ctx, 0);
+    rsxSetDepthTestEnable(ctx, GCM_FALSE); rsxSetDepthWriteEnable(ctx, 0); rsxSetZMinMaxControl(ctx, GCM_FALSE, GCM_TRUE, GCM_FALSE);
+    rsxSetCullFaceEnable(ctx, GCM_FALSE); rsxSetAlphaTestEnable(ctx, GCM_FALSE); rsxSetShadeModel(ctx, GCM_SHADE_MODEL_SMOOTH);
+    rsxSetUserClipPlaneControl(ctx, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE);
+    rsxSetBlendEnable(ctx, GCM_TRUE); rsxSetBlendEquation(ctx, GCM_FUNC_ADD, GCM_FUNC_ADD);
+    rsxSetBlendFunc(ctx, GCM_SRC_ALPHA, GCM_ONE_MINUS_SRC_ALPHA, GCM_ONE, GCM_ZERO);
+
+    t.format = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN | GCM_TEXTURE_FORMAT_NRM; t.mipmap = 1; t.dimension = GCM_TEXTURE_DIMS_2D; t.cubemap = GCM_FALSE;
+    t.remap = GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT | GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT
+            | GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT | GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT
+            | GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT | GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT
+            | GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT | GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT;
+    t.width = UI_W; t.height = UI_H; t.depth = 1; t.location = GCM_LOCATION_CELL; t.pitch = UI_W * 4; t.offset = off;
+    rsxInvalidateTextureCache(ctx, GCM_INVALIDATE_TEXTURE);
+    rsxLoadTexture(ctx, 0, &t); rsxTextureControl(ctx, 0, GCM_TRUE, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
+    rsxTextureFilter(ctx, 0, 0, GCM_TEXTURE_LINEAR, GCM_TEXTURE_LINEAR, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+    rsxTextureWrapMode(ctx, 0, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
+
+    rsxLoadVertexProgram(ctx, glass.v, glass.vcode);
+    rsxSetFragmentProgramParameter(ctx, glass.f, glass.back, back, glass.at, GCM_LOCATION_RSX);
+    rsxLoadFragmentProgramLocation(ctx, glass.f, glass.at, GCM_LOCATION_RSX);
+    rsxDrawVertexBegin(ctx, GCM_TYPE_QUADS);
+    for (i = 0; i < 4; i++) { rsxDrawVertex2f(ctx, GCM_VERTEX_ATTRIB_TEX0, tex[i]); rsxDrawVertex4f(ctx, GCM_VERTEX_ATTRIB_POS, corner[i]); }
+    rsxDrawVertexEnd(ctx);
+}
+
 static void present(Frame *f)
 {
     enum { RIM = 16 };
@@ -246,9 +307,13 @@ static void present(Frame *f)
         p.x += x; p.y += y;
         black(0, 0, dw, p.y); black(0, p.y + p.h, dw, dh - p.y - p.h);
         black(0, p.y, p.x, p.h); black(p.x + p.w, p.y, dw - p.x - p.w, p.h);
-        if (o == 1) { int a = (y0 + dy) * h / UI_H & ~1; blit(c, cp, 0, y0, UI_W, UI_H - y0 - dy, x, y + a, w, h - a); }
         if ((n = app_toast()) > 1) blit(c, cp, TOAST_X, TOAST_H - n, TOAST_W, n, x + TOAST_X * w / UI_W, y, TOAST_W * w / UI_W, n * h / UI_H);
         { const Rect *s; for (n = app_subs(&s, &dy); n > 0; n--, s++) { int l = s->x * w / UI_W, t = (s->y + dy) * h / UI_H; blit(c, cp, s->x, s->y, s->w, s->h, x + l, y + t, (s->x + s->w) * w / UI_W - l, (s->y + dy + s->h) * h / UI_H - t); } }
+        if (o == 1) {
+            int a = (y0 + dy) * h / UI_H & ~1; float solid = app_bar_solid();
+            if (solid < 1 && glass_init()) bar_glass(c, y0, UI_H - y0 - dy, x, y + a, w, h - a, solid);
+            else blit(c, cp, 0, y0, UI_W, UI_H - y0 - dy, x, y + a, w, h - a);
+        }
     }
 
     if (!first) while (gcmGetFlipStatus()) sysUsleep(200);

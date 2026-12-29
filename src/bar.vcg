@@ -1,0 +1,6 @@
+// The four corners of the bar go through as they are. See bar_glass() in plat_ps3.c.
+void main(float4 position : POSITION, float2 texcoord : TEXCOORD0, out float4 oPosition : POSITION, out float2 oTexcoord : TEXCOORD0)
+{
+    oPosition = position;
+    oTexcoord = texcoord;
+}

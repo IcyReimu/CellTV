@@ -1,0 +1,8 @@
+// The bar over the picture. back: the colour of its background, and how solid that is. The more a pixel differs
+// from the background, the more solid it gets, so writing and icons stay clear. ui_solid() marks the rest with alpha 0.
+void main(float2 texcoord : TEXCOORD0, uniform sampler2D canvas : TEXUNIT0, uniform float4 back, out float4 oColor : COLOR0)
+{
+    float4 c = tex2D(canvas, texcoord);
+    float3 d = c.rgb - back.rgb;
+    oColor = float4(c.rgb, saturate(back.a + dot(d, d) * 16.0f + 1.0f - c.a));
+}

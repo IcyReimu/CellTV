@@ -26,7 +26,7 @@ static int gsel[NTABS], isel[NTABS], epsel;
 static int *view, nview, cview, view_tab = -1, view_group = -1, view_gen, gen;
 static char notice[320]; static int64_t notice_until;
 static char expiry[32];
-static int opt_anim = 1, opt_sounds = 1, opt_update = 1, opt_icons = 1;     /* settings */
+static int opt_anim = 1, opt_update = 1, opt_icons = 1;     /* settings */
 static int changed;                            /* some are not saved yet: that waits until the page is left */
 /* size of the whole program in percent of the screen; 0: whatever this screen needs */
 int app_size_usual = 100;
@@ -49,6 +49,7 @@ static const char *const picwhat[NPIC] = {
     "Only wider, for old shows with black bars at the sides.",
     "Always widescreen, for channels that look too narrow.",
     "Always 4:3, for channels that look too wide." };
+static int bar_clear;                                   /* how see-through the bar is, in percent of the most that is allowed */
 static int pic, pic_w = 100, pic_h = 100;
 /* theme and accent; times in minutes after midnight */
 enum { TH_DARK, TH_LIGHT, TH_TIMED, NTHEME };
@@ -65,7 +66,7 @@ static int look_light;                         /* the light theme is on now */
 static uint32_t pal_from[NPAL], pal_to[NPAL]; static int64_t pal_t0;      /* the colours glide over */
 static int64_t clock_s; static int clock_12, clock_mdy;      /* the console's local time */
 /* the panel for picture and sound that takes the place of the bar while watching */
-enum { T_SHAPE, T_WIDTH, T_HEIGHT, T_DELAY, T_SUBS, NTUNE };      /* the last one only for films and episodes */
+enum { T_SHAPE, T_WIDTH, T_HEIGHT, T_DELAY, T_BAR, T_SUBS, NTUNE };      /* the last one only for films and episodes */
 static char opt_subs[16];                      /* language of the subtitles; "": off, "und": any */
 static int tuning, tune_sel, tune_ms, tune_dirty;
 static int64_t tune_t0;
@@ -90,6 +91,9 @@ static void vol_switch(void)
     else { vol_db = vol ? (int)floorf(40 * log10f(vol / 100.f) + .5f) : DB_MIN; if (vol && vol_db <= DB_MIN) vol_db = DB_MIN + 1; }
     opt_db = !opt_db; vol_apply();
 }
+/* The menu's own sounds: 50% is how they were made, at 100% they are four times that. */
+static int snd_vol = 50;
+static void snd_apply(void) { sounds_volume(snd_vol * snd_vol / 2500.f); }
 static void vol_text(char *o, size_t n) { if (silent()) snprintf(o, n, "Muted"); else if (!opt_db) snprintf(o, n, "%d%%", vol); else snprintf(o, n, vol_db ? "%+d dB" : "%d dB", vol_db); }
 
 /* Channels, films and series that are remembered, by a stable key: "live:123" for Xtream; for playlists, whose
@@ -172,7 +176,9 @@ static int read_config(const char *file, Source *list, int *use)
         else if (!strcmp(l, "volume")) vol = percent(v, 0, 100, 100);
         else if (!strcmp(l, "volume_db")) vol_db = percent(v, DB_MIN, DB_MAX, 0);
         else if (!strcmp(l, "volume_in_db")) opt_db = atoi(v) != 0;
-        else if (!strcmp(l, "menu_sounds")) opt_sounds = atoi(v) != 0;
+        else if (!strcmp(l, "menu_sounds")) { if (!atoi(v)) snd_vol = 0; }        /* until 0.7.0 */
+        else if (!strcmp(l, "menu_volume")) snd_vol = percent(v, 0, 100, 50);
+        else if (!strcmp(l, "bar_transparency")) bar_clear = percent(v, 0, 100, 0);
         else if (!strcmp(l, "check_for_updates")) opt_update = atoi(v) != 0;
         else if (!strcmp(l, "channel_icons")) opt_icons = atoi(v) != 0;
         else if (!strcmp(l, "theme")) theme = one_of(v, themename, NTHEME, theme);
@@ -214,7 +220,7 @@ static void save_config(void)
     FILE *f = save_open("source.txt"); int i;
     changed = 0;
     if (!f) { say("Could not save your settings."); return; }
-    fprintf(f, "allow_untrusted_https=%d\nanimations=%d\nmenu_sounds=%d\ncheck_for_updates=%d\nchannel_icons=%d\n", net_insecure, opt_anim, opt_sounds, opt_update, opt_icons);
+    fprintf(f, "allow_untrusted_https=%d\nanimations=%d\nmenu_volume=%d\nbar_transparency=%d\ncheck_for_updates=%d\nchannel_icons=%d\n", net_insecure, opt_anim, snd_vol, bar_clear, opt_update, opt_icons);
     fprintf(f, "theme=%s\naccent=%s\nlight_from=%02d:%02d\ndark_from=%02d:%02d\n", themename[theme], accents[accent].name, light_from / 60, light_from % 60, dark_from / 60, dark_from % 60);
     fprintf(f, "screen_width=%d\nscreen_height=%d\ntv_shape=%s\npicture=%s\npicture_width=%d\npicture_height=%d\nsubtitles=%s\n", size_w, size_h, tvname[tv], picname[pic], pic_w, pic_h, opt_subs[0] ? opt_subs : "off");
     fprintf(f, "volume=%d\nvolume_db=%d\nvolume_in_db=%d\n", vol, vol_db, opt_db);
@@ -895,7 +901,7 @@ static const struct { const char *name; int opens, value; const char *help; } se
     [S_ANIM]   = { "Animations", 0, 1, "Smooth movements and fades. Turn them off if the menu feels slow." },
     [S_VOLUME] = { "Volume", 0, 1, "How loud channels, movies and series play. You can also change it while you watch." },
     [S_DB]     = { "Advanced volume (dB)", 0, 1, "Shows the volume in decibels instead of percent, and goes up to +12 dB, which is louder than the original. Good for channels that are too quiet." },
-    [S_SOUNDS] = { "Menu sounds", 0, 1, "Quiet sounds as you move through the menus. They never play while you watch something." },
+    [S_SOUNDS] = { "Menu sounds", 0, 1, "How loud the sounds are as you move through the menus, or off. They never play while you watch something." },
     [S_FIT]    = { "Screen size", 0, 0, "Makes all of CellTV smaller, including the picture. Use this if your TV cuts off the edges." },
     [S_TV]     = { "Aspect ratio", 0, 1, "Automatic follows the display settings of the PS3. Change this if the picture looks too wide or too thin on every channel." },
     [S_UPDATE] = { NULL, 0, 0, NULL },
@@ -928,12 +934,13 @@ static const char *set_name(int i, char *right, size_t rsz)
         break;
     case S_SOUND: snprintf(right, rsz, "%s", silent() ? "" : "Volume "); n = strlen(right); vol_text(right + n, rsz - n); break;
     case S_VOLUME: vol_text(right, rsz); break;
+    case S_SOUNDS: if (snd_vol) snprintf(right, rsz, "%d%%", snd_vol); else snprintf(right, rsz, "Off"); break;
     case S_LOOK: snprintf(right, rsz, "%s, %s", themename[theme], accents[accent].name); break;
     case S_THEME: snprintf(right, rsz, "%s", themename[theme]); break;
     case S_LIGHT: time_text(right, rsz, light_from); break;
     case S_DARK: time_text(right, rsz, dark_from); break;
     case S_ACCENT: snprintf(right, rsz, "%s", accents[accent].name); break;
-    case S_ICONS: case S_ANIM: case S_SOUNDS: case S_DB: case S_AUTO: case S_CERT: snprintf(right, rsz, "%s", (i == S_DB ? opt_db : i == S_ICONS ? opt_icons : i == S_ANIM ? opt_anim : i == S_SOUNDS ? opt_sounds : i == S_AUTO ? opt_update : net_insecure) ? "On" : "Off"); break;
+    case S_ICONS: case S_ANIM: case S_DB: case S_AUTO: case S_CERT: snprintf(right, rsz, "%s", (i == S_DB ? opt_db : i == S_ICONS ? opt_icons : i == S_ANIM ? opt_anim : i == S_AUTO ? opt_update : net_insecure) ? "On" : "Off"); break;
     case S_REMOVE: if (sure) return "Press " I_CROSS "again to remove it"; break;
     case S_EDIT: return from_usb(&lists[one]) ? "Copy again from a USB drive" : lists[one].type == SRC_XTREAM ? "Change the login" : "Change the address";
     case S_UPDATES: case S_UPDATE:
@@ -997,7 +1004,7 @@ static void set_value(int i, int step)
     case S_DARK: dark_from = (dark_from + step * 15 + 1440) % 1440; break;
     case S_ACCENT: accent = wrapi(accent, step, NACCENT); break;
     case S_ANIM: opt_anim = !opt_anim; break;
-    case S_SOUNDS: opt_sounds = !opt_sounds; break;
+    case S_SOUNDS: snd_vol = limit(snd_vol + step * 10, 0, 100); snd_apply(); break;
     case S_VOLUME: vol_step(step); break;
     case S_DB: vol_switch(); break;
     case S_TV: tv = wrapi(tv, step, NTV); break;
@@ -1105,6 +1112,7 @@ static void tune_input(unsigned k)
     case T_WIDTH: pic_w = limit(pic_w + d, 50, 200); break;
     case T_HEIGHT: pic_h = limit(pic_h + d, 50, 200); break;
     case T_DELAY: ms = limit(ms + d * 50, -DELAY_MAX, DELAY_MAX); break;
+    case T_BAR: bar_clear = limit(bar_clear + d * 10, 0, 100); break;
     case T_SUBS:
         n = player_subs(t, &on, &pics);
         if (!n) break;
@@ -1112,7 +1120,7 @@ static void tune_input(unsigned k)
         snprintf(opt_subs, sizeof opt_subs, "%s", on < 0 ? "" : t[on].lang);
         player_subs_choose(on); player_subs_language(opt_subs); tune_t0 = now_us(); break;
     }
-    if (k & K_SQUARE) { pic = PIC_ORIGINAL; pic_w = pic_h = 100; ms = 0; }
+    if (k & K_SQUARE) { pic = PIC_ORIGINAL; pic_w = pic_h = 100; ms = bar_clear = 0; }
     if (ms != tune_ms) player_delay(tune_ms = ms);
     if (d || (k & K_SQUARE)) tune_dirty = 1;
 }
@@ -1253,7 +1261,7 @@ static void press(unsigned k)
 static unsigned situation(void)
 {
     const int v[] = { scr, tab, col, page, psel[page], gsel[tab], isel[tab], finding, epsel, sched.sel, fav.gen, recent.gen, fitting, size_w, size_h, theme, accent, light_from, dark_from, tv,
-                      opt_anim, opt_sounds, vol, vol_db, opt_db, opt_update, opt_icons, net_insecure };
+                      opt_anim, snd_vol, vol, vol_db, opt_db, opt_update, opt_icons, net_insecure };
     unsigned h = 0; size_t i;
     for (i = 0; i < sizeof v / sizeof *v; i++) h = h * 1000003 + v[i];
     return h;
@@ -1293,7 +1301,7 @@ void app_input(unsigned k)
     if (!k) return;
     dirty = 1; dead_end = 0; was = situation();
     press(k);
-    if (watching || !opt_sounds) return;
+    if (watching) return;
     if (dead_end) sounds_play(SND_BACK);
     else if (k & K_OK) sounds_play(SND_ENTER);
     else if (was != situation()) sounds_play(k & K_BACK ? SND_BACK : k & (K_SQUARE | K_TRI | K_R2 | K_SELECT | K_START) ? SND_ENTER : SND_MOVE);      /* silent at the end of the road */
@@ -1736,26 +1744,29 @@ static void hms(char *o, size_t n, int64_t us) { int s = us / 1000000; if (s >= 
 /* four values side by side, so that the panel is no higher than the bar and most of the picture stays in view */
 static void draw_tune(float fade)
 {
-    static const char *const what[NTUNE] = { I_SHAPE "Shape", I_WIDTH "Width", I_HEIGHT "Height", I_SOUND "Sound", I_SUBS "Subtitles" };
+    static const char *const what[NTUNE] = { I_SHAPE "Shape", I_WIDTH "Width", I_HEIGHT "Height", I_SOUND "Sound", I_CLEAR "Transparency", I_SUBS "Subtitles" };
     SubTrack st[SUBS_MAX]; int on, pics, nst = player_subs(st, &on, &pics), cells = play_kind == KIND_LIVE ? T_SUBS : NTUNE, i, w = (UI_W - 128 - (cells - 1) * 16) / cells; char v[NTUNE][32], t[200]; const char *s; float a;
     snprintf(v[T_SHAPE], sizeof v[0], "%s", picname[pic]);
     snprintf(v[T_WIDTH], sizeof v[0], "%d%%", pic_w); snprintf(v[T_HEIGHT], sizeof v[0], "%d%%", pic_h);
     if (!tune_ms) snprintf(v[T_DELAY], sizeof v[0], "On time");
     else snprintf(v[T_DELAY], sizeof v[0], "%d.%02d s %s", abs(tune_ms) / 1000, abs(tune_ms) % 1000 / 10, tune_ms > 0 ? "later" : "earlier");
+    snprintf(v[T_BAR], sizeof v[0], "%d%%", bar_clear);
     snprintf(v[T_SUBS], sizeof v[0], "%s", !nst ? "None" : on < 0 ? "Off" : *(s = subs_language(st[on].lang)) ? s : "On");
     ui_alpha(fade);
     for (i = 0; i < cells; i++) {
-        int x = 64 + i * (w + 16), lit = i == tune_sel;
+        int x = 64 + i * (w + 16), lit = i == tune_sel, big;
         ui_round(x, STRIP + 14, w, 74, 8, lit ? C_ACCENT : C_PANEL);
-        ui_text(x + 16, STRIP + 22, 18, lit ? C_ONACC : C_DIM, what[i], 0);
-        ui_text(x + 16, STRIP + 47, 28, lit ? C_ONACC : C_TEXT, v[i], w - 32);
+        ui_text(x + 16, STRIP + 22, 18, lit ? C_ONACC : C_DIM, what[i], w - 24);
+        big = ui_text_w(28, v[i]) <= w - 32;
+        ui_text(x + 16, STRIP + (big ? 47 : 51), big ? 28 : 21, lit ? C_ONACC : C_TEXT, v[i], w - 32);
+        if (lit && bar_clear) ui_solid(x + 8, STRIP + 14, w - 16, 74);      /* its writing is as dark as the bar */
     }
     if (tune_sel == T_SHAPE && (i = same_as(pic)) != pic) { snprintf(t, sizeof t, "%s This channel already fits, so it looks the same as %s.", picwhat[pic], picname[i]); s = t; }
     else if (tune_sel == T_SUBS) {
         if (nst && on >= 0) snprintf(t, sizeof t, "%d of %d%s%.100s%s", on + 1, nst, st[on].title[0] ? ": " : "", st[on].title, st[on].forced ? " (only for foreign speech)" : "");
         else snprintf(t, sizeof t, nst ? "This file has subtitles in %d version%s. CellTV remembers the language you choose." : pics ? "The subtitles of this file are pictures instead of text, which CellTV cannot show." : "This file has no subtitles.", nst, nst == 1 ? "" : "s");
         s = t;
-    } else s = tune_sel == T_SHAPE ? picwhat[pic] : tune_sel == T_WIDTH ? "Makes the picture wider or narrower, on top of the shape you chose." : tune_sel == T_HEIGHT ? "Makes the picture taller or flatter, on top of the shape you chose."
+    } else s = tune_sel == T_SHAPE ? picwhat[pic] : tune_sel == T_WIDTH ? "Makes the picture wider or narrower, on top of the shape you chose." : tune_sel == T_HEIGHT ? "Makes the picture taller or flatter, on top of the shape you chose." : tune_sel == T_BAR ? "How much of the picture shines through this bar. Words and icons stay solid."
                          : "Only for this channel. If you hear people before their lips move, choose later.";
     a = since(tune_t0, 220);
     ui_alpha(a * fade); ui_text(64 + (int)((1 - a) * 12), STRIP + 97, 19, C_TEXT, s, UI_W - 128); ui_alpha(1);
@@ -1859,6 +1870,7 @@ int app_toast(void) { float v = toast_v; return (int)(v * v * (3 - 2 * v) * (toa
 
 static int video_on_screen;
 static float bar_v;                             /* 0 = the bar is away, 1 = fully there */
+float app_bar_solid(void) { return 1 - bar_clear * .006f; }        /* 100% is as far as it can still be read well */
 int app_overlay(int *y0, int *dy)
 {
     if (scr != SCR_PLAY || !video_on_screen) return 2;
@@ -1868,7 +1880,7 @@ int app_overlay(int *y0, int *dy)
 }
 
 /* ---- subtitles ----
- * The graphics chip can only copy, not blend, so every line has a dark box of its own. They are drawn above the
+ * They are copied to the screen, which cannot blend, so every line has a dark box of its own. They are drawn above the
  * bar and shown lower down as long as it is away. */
 #define SUB_LINES 4
 #define SUB_H 48
@@ -1990,7 +2002,7 @@ void app_init(void)
     if (nlists) src = lists[cur]; else { scr = SCR_SETUP; page = PG_SETUP; }
     load_own();
     if (nlists) source_changed(1);
-    vol_apply(); clock_tick(); look_update(1); player_subs_language(opt_subs);
+    vol_apply(); snd_apply(); clock_tick(); look_update(1); player_subs_language(opt_subs);
     up_due = now_us() + 3000000;
 }
 

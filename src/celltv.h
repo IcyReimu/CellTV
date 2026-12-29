@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.7.0"
+#define APP_VERSION "0.7.1"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -220,6 +220,7 @@ extern int audio_out_latency_us;
 enum { SND_MOVE, SND_ENTER, SND_BACK, SND_COUNT };
 void  sounds_init(void);
 void  sounds_play(int which);
+void  sounds_volume(float gain);             /* 1: as they were made */
 void  sounds_mix(float *stereo, int frames, int over);
 
 /* ---- vdec_*.c: hardware (PS3) or test decoder ---- */
@@ -251,6 +252,7 @@ void  ui_init(void);
 void  ui_target(uint32_t *pix);
 void  ui_fill(int x, int y, int w, int h, uint32_t c);
 void  ui_round(int x, int y, int w, int h, int r, uint32_t c);
+void  ui_solid(int x, int y, int w, int h);
 int   ui_text(int x, int y, int size, uint32_t c, const char *s, int maxw); /* y = top; returns width */
 int   ui_text_w(int size, const char *s);
 void  ui_image(int x, int y, int w, int h, const uint32_t *pix, float a);    /* ARGB; a: 0..1 */
@@ -280,6 +282,7 @@ void  ui_spinner(int cx, int cy, int r, uint32_t c, float phase);
 #define I_SOUND  "\xEE\x80\x8E"
 #define I_SUBS   "\xEE\x80\x8F"
 #define I_START  "\xEE\x80\x90"
+#define I_CLEAR  "\xEE\x80\x91"
 /* the colours, which depend on the theme and the accent */
 enum { P_BG, P_SURFACE, P_PANEL, P_LINE, P_TEXT, P_DIM, P_ACCENT, P_ACCDIM, P_ACCTEXT, P_ERROR, NPAL };
 extern uint32_t ui_pal[NPAL];
@@ -321,6 +324,7 @@ float app_shape(void);                       /* the same, unless the user knows 
 #define TOAST_X 320
 #define TOAST_W 640
 #define TOAST_H 96
+float app_bar_solid(void);                   /* 1: nothing shines through the background of the bar */
 int   app_toast(void);
 /* The subtitles: boxes on the canvas that go on top of the picture, each moved down by *down. Returns how many. */
 typedef struct { int x, y, w, h; } Rect;        /* x: a multiple of 16 */

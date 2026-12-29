@@ -150,6 +150,14 @@ void ui_fill(int x, int y, int w, int h, uint32_t c)
     for (j = 0; j < h; j++) fill_row(T + (y + j) * UI_W + x, w, c);
 }
 
+/* What is there now stays solid when the bar is see-through (bar.fcg), whatever its colour. Drawing on it ends that. */
+void ui_solid(int x, int y, int w, int h)
+{
+    int i, j;
+    x += OX; y += OY;
+    for (j = y < CY0 ? CY0 : y; j < y + h && j < CY1; j++) for (i = x < CX0 ? CX0 : x; i < x + w && i < CX1; i++) T[j * UI_W + i] &= 0xFFFFFF;
+}
+
 /* A finished picture; only its corners let anything shine through. */
 void ui_image(int x, int y, int w, int h, const uint32_t *pix, float alpha)
 {
@@ -204,8 +212,8 @@ void ui_round(int x, int y, int w, int h, int r, uint32_t c)
  * They are written into texts as the private characters I_CROSS and so on, so that they take part in
  * measuring, wrapping and shortening like any letter. Drawn from formulas, once per size. */
 #define ICON0 0xE000
-enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_UD, G_LR, G_SHAPE, G_WIDTH, G_HEIGHT, G_SOUND, G_SUBS, G_START, NICON };
-#define IS_SYMBOL(k) ((k) >= G_SHAPE && (k) <= G_SUBS)
+enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_UD, G_LR, G_SHAPE, G_WIDTH, G_HEIGHT, G_SOUND, G_SUBS, G_START, G_CLEAR, NICON };
+#define IS_SYMBOL(k) (((k) >= G_SHAPE && (k) <= G_SUBS) || (k) == G_CLEAR)
 typedef struct { int size, w, h; unsigned char *body, *mark; } Icon;      /* two layers, each with its colour; symbols have no body */
 static Icon icons[NICON][4];
 /* like the real buttons, these are dark in every theme */
@@ -250,6 +258,8 @@ static float symbol(int k, float x, float y, float s)
         r = sqrtf(x * x + y * y); b = fabsf(r - s * .14f); r = fabsf(r - s * .27f); b = (b < r ? b : r) - lw;      /* waves */
         r = (w - x) * .707f; b = b > r ? b : r;                                                  /* only to the right */
         a = a < b ? a : b;
+    } else if (k == G_CLEAR) {              /* a circle, half of it filled */
+        r = sqrtf(x * x + y * y) - s * .25f; a = r > x ? r : x; b = fabsf(r) - lw; a = a < b ? a : b;
     } else if (k == G_SUBS) {
         a = seg(x, y, -.4f * s, .06f * s, -.1f * s, .06f * s); b = seg(x, y, .1f * s, .06f * s, .4f * s, .06f * s); a = a < b ? a : b;
         b = seg(x, y, -.28f * s, .22f * s, .28f * s, .22f * s); a = (a < b ? a : b) - lw * 1.2f;
