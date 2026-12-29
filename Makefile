@@ -54,8 +54,8 @@ endef
 # as a library, so that only what is needed gets into the program
 $(B)/libtls.a: $(TLSOBJ)
 	rm -f $@ && $(AR) rcs $@ $^
-$(B)/celltv.elf: $(OBJ) $(B)/libtls.a
-	$(CC) $(MACHDEP) $^ $(LIBS) -o $@
+$(B)/celltv.elf: $(OBJ) $(B)/libtls.a $(wildcard $(FFMPEG)/lib/*.a)
+	$(CC) $(MACHDEP) $(OBJ) $(B)/libtls.a $(LIBS) -o $@
 $(B)/celltv.self: $(B)/celltv.elf
 clean:
 	rm -rf $(B)

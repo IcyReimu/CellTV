@@ -361,14 +361,29 @@ static void on_event(u64 st, u64 param, void *u)
 }
 
 /* ---- controller, with repeat for the arrows and paging ---- */
+/* The BD remote control, and television remotes that control the PS3 over HDMI. They send a code for the button
+ * that is down, and 0xFF when it is released. */
+static void remote_read(int port, unsigned *level)
+{
+    static unsigned was[7]; static int told, known; padData d; u32 type = PAD_TYPE_REMOTE; unsigned code;
+    if (!known) { known = 1; LOG("remote control connected"); }
+    memset(&d, 0, sizeof d); d.button[25] = 0xFFFF;
+    if (ioPadGetDataExtra(port, &type, &d)) return;
+    code = d.button[25];
+    if (code == 0xFFFF || (d.len <= 0 && !code)) return;         /* nothing new */
+    if (code != was[port] && code != 0xFF && told < 40) { told++; LOG("remote button 0x%02x", code); }
+    was[port] = code; *level = remote_key(code);
+}
 static unsigned pad_read(void)
 {
     static unsigned held; static int64_t next;
     static unsigned level[7];
-    padInfo inf; unsigned now = 0, out; int i; int64_t t = now_us();
+    padInfo inf; padInfo2 inf2; unsigned now = 0, out; int i; int64_t t = now_us();
     ioPadGetInfo(&inf);
+    memset(&inf2, 0, sizeof inf2); if (ioPadGetInfo2(&inf2)) memset(&inf2, 0, sizeof inf2);
     for (i = 0; i < 7; i++) {
         padData d;
+        if ((inf2.port_status[i] & 1) && inf2.device_type[i] == PAD_TYPE_REMOTE) { remote_read(i, &level[i]); now |= level[i]; continue; }
         if (!inf.status[i]) { level[i] = 0; continue; }
         memset(&d, 0, sizeof d);
         if (!ioPadGetData(i, &d) && d.len > 0) {
@@ -398,7 +413,7 @@ static unsigned pad_read(void)
     if (K.state != OSK_OFF) { held = now; return 0; }
     out = now & ~held;
     if (out) next = t + 400000;
-    else if ((now & (K_UP | K_DOWN | K_LEFT | K_RIGHT | K_L1 | K_R1)) && t > next) { out = now & (K_UP | K_DOWN | K_LEFT | K_RIGHT | K_L1 | K_R1); next = t + 70000; }
+    else if ((now & K_REPEAT) && t > next) { out = now & K_REPEAT; next = t + 70000; }
     held = now;
     return out;
 }

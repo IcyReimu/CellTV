@@ -1,5 +1,15 @@
 # Changes
 
+## 0.7.0
+
+Volume control, remote controls, and free channels that play through their ad breaks.
+
+- **Volume:** Left and Right on live TV, Up and Down in movies and series. Advanced volume, under Settings > Sound, counts in
+  decibels and goes up to +12 dB for channels that are too quiet.
+- **Remote controls:** CellTV works with the PS3's BD remote control. This is new, so please report buttons that do nothing.
+- **Fixed:** free channels such as Pluto TV no longer freeze or go silent when an ad break begins or ends.
+- **Fixed:** a channel that is interrupted for a moment connects again by itself instead of stopping with an error.
+
 ## 0.6.0
 
 Search, subtitles, a TV guide, and a list of what you viewed recently.

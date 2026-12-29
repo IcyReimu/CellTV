@@ -27,7 +27,8 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 - Recently viewed channels, movies and series
 - Several saved playlists and providers to switch between, each with its own favourites
 - Categories, resuming films, and very large channel lists
-- Aspect ratio, screen size and sound delay controls
+- Volume, aspect ratio, screen size and sound delay controls
+- Works with the PS3 controller and the BD remote control
 - Dark and light modes with eight accent colours
 - Channel icons, and updates from within the app
 
@@ -81,13 +82,26 @@ Your logins are stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/
 | Circle | Back | Stop |
 | Square | Favourite | Favourite |
 | Triangle | Search; remove from Recently viewed | Hide or show the bar |
-| Up / Down | Move | Change channel |
-| Left / Right | Switch column | Back 10 s, forward 30 s in a film |
+| Up / Down | Move | Change channel; volume in a film |
+| Left / Right | Switch column | Volume; back 10 s, forward 30 s in a film |
 | L1 / R1 | Page | Change channel; 5 minutes in a film |
 | L2 | | Next aspect ratio |
 | R2 | Clear all of Recently viewed | Picture size, sound delay and subtitles |
 | Start | Guide | Guide; pause a film |
 | Select | Settings | Technical details |
+
+On the BD remote control, these work as well:
+
+| Button | Lists | Watching |
+|---|---|---|
+| Play, Pause, Stop | Play opens | Play, pause a film, stop |
+| Prev / Next | Page | Change channel; 5 minutes in a film |
+| Scan | Page | Back 10 s, forward 30 s in a film |
+| Subtitle, Audio | | Subtitles of a film, sound delay |
+| Display | | Technical details |
+| Pop up menu | Settings | Hide or show the bar |
+| Top menu | Settings | Stop |
+| Red, Green, Yellow, Blue | Square, Triangle, L2, Start | The same |
 
 ## Reporting bugs
 

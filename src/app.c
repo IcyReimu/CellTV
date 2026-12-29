@@ -70,6 +70,27 @@ static char opt_subs[16];                      /* language of the subtitles; "":
 static int tuning, tune_sel, tune_ms, tune_dirty;
 static int64_t tune_t0;
 static int64_t toast_until; static float toast_v;      /* the label at the top; how far it has come in, 0..1 */
+/* how loud: in percent, or in decibels, where 0 is the original and more is possible. The least is silence. */
+#define DB_MIN -60
+#define DB_MAX 12
+static int vol = 100, vol_db, opt_db, toast_vol;        /* toast_vol: the label shows this, not the shape */
+static int silent(void) { return opt_db ? vol_db <= DB_MIN : !vol; }
+/* percent follow the ear, so that the steps feel even: 50% is a quarter of the voltage */
+static void vol_apply(void) { player_volume(silent() ? 0 : opt_db ? powf(10, vol_db / 20.f) : vol * vol / 10000.f); }
+static void vol_step(int d)
+{
+    if (opt_db) { vol_db += d; if (vol_db < DB_MIN) vol_db = DB_MIN; if (vol_db > DB_MAX) vol_db = DB_MAX; }
+    else { vol += d * 5; if (vol < 0) vol = 0; if (vol > 100) vol = 100; }
+    vol_apply();
+}
+/* The other way to count, at the same loudness; percent end at the original. */
+static void vol_switch(void)
+{
+    if (opt_db) { vol = silent() ? 0 : vol_db >= 0 ? 100 : (int)(powf(10, vol_db / 40.f) * 20 + .5f) * 5; if (!vol && !silent()) vol = 5; }
+    else { vol_db = vol ? (int)floorf(40 * log10f(vol / 100.f) + .5f) : DB_MIN; if (vol && vol_db <= DB_MIN) vol_db = DB_MIN + 1; }
+    opt_db = !opt_db; vol_apply();
+}
+static void vol_text(char *o, size_t n) { if (silent()) snprintf(o, n, "Muted"); else if (!opt_db) snprintf(o, n, "%d%%", vol); else snprintf(o, n, vol_db ? "%+d dB" : "%d dB", vol_db); }
 
 /* Channels, films and series that are remembered, by a stable key: "live:123" for Xtream; for playlists, whose
  * addresses may change, it holds the name. The table finds them; at: number + 1. gen changes with every change. */
@@ -148,6 +169,9 @@ static int read_config(const char *file, Source *list, int *use)
         else if (!strcmp(l, "allow_untrusted_https")) net_insecure = atoi(v) != 0;
         else if (!strcmp(l, "animations")) opt_anim = atoi(v) != 0;
         else if (!strcmp(l, "subtitles")) snprintf(opt_subs, sizeof opt_subs, "%s", strcmp(v, "off") ? v : "");
+        else if (!strcmp(l, "volume")) vol = percent(v, 0, 100, 100);
+        else if (!strcmp(l, "volume_db")) vol_db = percent(v, DB_MIN, DB_MAX, 0);
+        else if (!strcmp(l, "volume_in_db")) opt_db = atoi(v) != 0;
         else if (!strcmp(l, "menu_sounds")) opt_sounds = atoi(v) != 0;
         else if (!strcmp(l, "check_for_updates")) opt_update = atoi(v) != 0;
         else if (!strcmp(l, "channel_icons")) opt_icons = atoi(v) != 0;
@@ -193,6 +217,7 @@ static void save_config(void)
     fprintf(f, "allow_untrusted_https=%d\nanimations=%d\nmenu_sounds=%d\ncheck_for_updates=%d\nchannel_icons=%d\n", net_insecure, opt_anim, opt_sounds, opt_update, opt_icons);
     fprintf(f, "theme=%s\naccent=%s\nlight_from=%02d:%02d\ndark_from=%02d:%02d\n", themename[theme], accents[accent].name, light_from / 60, light_from % 60, dark_from / 60, dark_from % 60);
     fprintf(f, "screen_width=%d\nscreen_height=%d\ntv_shape=%s\npicture=%s\npicture_width=%d\npicture_height=%d\nsubtitles=%s\n", size_w, size_h, tvname[tv], picname[pic], pic_w, pic_h, opt_subs[0] ? opt_subs : "off");
+    fprintf(f, "volume=%d\nvolume_db=%d\nvolume_in_db=%d\n", vol, vol_db, opt_db);
     if (nlists) fprintf(f, "active=%d\n", lists[cur].id);
     for (i = 0; i < nlists; i++) {
         const Source *p = &lists[i];
@@ -422,7 +447,7 @@ static void open_tab_data(void)
     if (now_us() - tab_t0 > 300000 || go_in) job_start(JOB_LOAD, k, NULL);
 }
 
-enum { PG_SETUP, PG_ROOT, PG_LISTS, PG_MINE, PG_ONE, PG_ADD, PG_LOOK, PG_SCREEN, PG_UPDATES, NPAGE };
+enum { PG_SETUP, PG_ROOT, PG_LISTS, PG_MINE, PG_ONE, PG_ADD, PG_LOOK, PG_SOUND, PG_SCREEN, PG_UPDATES, NPAGE };
 static int page = PG_ROOT;                     /* of the settings */
 
 /* Begins again with what src says. show: go to its channels. */
@@ -830,23 +855,25 @@ static void usb_import(int into)
 }
 
 /* ---- settings ---- */
-enum { S_END, S_PLAYLISTS, S_LOOK, S_SCREEN, S_UPDATES, S_MINE, S_ADD, S_RELOAD, S_CERT, S_XTREAM, S_M3U, S_USB, S_USE, S_RENAME, S_EDIT, S_REMOVE,
-       S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ICONS, S_ANIM, S_SOUNDS, S_FIT, S_TV, S_UPDATE, S_AUTO, S_LIST };      /* S_LIST + i: a saved playlist */
+enum { S_END, S_PLAYLISTS, S_LOOK, S_SOUND, S_SCREEN, S_UPDATES, S_MINE, S_ADD, S_RELOAD, S_CERT, S_XTREAM, S_M3U, S_USB, S_USE, S_RENAME, S_EDIT, S_REMOVE,
+       S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ICONS, S_ANIM, S_VOLUME, S_DB, S_SOUNDS, S_FIT, S_TV, S_UPDATE, S_AUTO, S_LIST };      /* S_LIST + i: a saved playlist */
 _Static_assert(MAXLISTS >= 8, "arrays for rows have this size");
 static const struct { const char *title; int up; uint8_t row[8]; } pages[NPAGE] = {      /* up: where Back leads */
     [PG_SETUP]   = { "", PG_SETUP, { S_XTREAM, S_M3U, S_USB, S_FIT, S_TV } },
-    [PG_ROOT]    = { "Settings", PG_ROOT, { S_PLAYLISTS, S_LOOK, S_SCREEN, S_UPDATES } },
+    [PG_ROOT]    = { "Settings", PG_ROOT, { S_PLAYLISTS, S_LOOK, S_SOUND, S_SCREEN, S_UPDATES } },
     [PG_LISTS]   = { "Playlists", PG_ROOT, { S_MINE, S_ADD, S_RELOAD, S_CERT } },
     [PG_MINE]    = { "My playlists", PG_LISTS, { S_END } },
     [PG_ONE]     = { "", PG_MINE, { S_USE, S_RENAME, S_EDIT, S_REMOVE } },
     [PG_ADD]     = { "Add a playlist", PG_LISTS, { S_XTREAM, S_M3U, S_USB } },
-    [PG_LOOK]    = { "Appearance", PG_ROOT, { S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ICONS, S_ANIM, S_SOUNDS } },
+    [PG_LOOK]    = { "Appearance", PG_ROOT, { S_THEME, S_LIGHT, S_DARK, S_ACCENT, S_ICONS, S_ANIM } },
+    [PG_SOUND]   = { "Sound", PG_ROOT, { S_VOLUME, S_DB, S_SOUNDS } },
     [PG_SCREEN]  = { "Screen", PG_ROOT, { S_FIT, S_TV } },
     [PG_UPDATES] = { "Updates", PG_ROOT, { S_UPDATE, S_AUTO } } };
 /* opens: a page. value: to go through with left and right. help: for the card next to it */
 static const struct { const char *name; int opens, value; const char *help; } sets[S_LIST] = {
     [S_PLAYLISTS] = { "Playlists", PG_LISTS, 0, "Switch between your TV providers and playlists, add new ones, or reload the channels." },
-    [S_LOOK]   = { "Appearance", PG_LOOK, 0, "Light or dark mode, the accent colour, channel icons, animations and menu sounds." },
+    [S_LOOK]   = { "Appearance", PG_LOOK, 0, "Light or dark mode, the accent colour, channel icons and animations." },
+    [S_SOUND]  = { "Sound", PG_SOUND, 0, "The volume of what you watch, and the sounds of the menu." },
     [S_SCREEN] = { "Screen", PG_SCREEN, 0, "For televisions that cut off the edges or show the picture too wide or too thin." },
     [S_UPDATES] = { "Updates", PG_UPDATES, 0, "Get the newest version of CellTV." },
     [S_MINE]   = { "My playlists", PG_MINE, 0, "Everything you have added. Switch to another one here, or rename, change and remove them." },
@@ -866,6 +893,8 @@ static const struct { const char *name; int opens, value; const char *help; } se
     [S_ACCENT] = { "Accent colour", 0, 1, "The colour of the highlight, the titles and the logo." },
     [S_ICONS]  = { "Channel icons", 0, 1, "Shows the logo of each channel in the lists. The first time, they take a moment to appear. Turn them off if the lists feel slow." },
     [S_ANIM]   = { "Animations", 0, 1, "Smooth movements and fades. Turn them off if the menu feels slow." },
+    [S_VOLUME] = { "Volume", 0, 1, "How loud channels, movies and series play. You can also change it while you watch." },
+    [S_DB]     = { "Advanced volume (dB)", 0, 1, "Shows the volume in decibels instead of percent, and goes up to +12 dB, which is louder than the original. Good for channels that are too quiet." },
     [S_SOUNDS] = { "Menu sounds", 0, 1, "Quiet sounds as you move through the menus. They never play while you watch something." },
     [S_FIT]    = { "Screen size", 0, 0, "Makes all of CellTV smaller, including the picture. Use this if your TV cuts off the edges." },
     [S_TV]     = { "Aspect ratio", 0, 1, "Automatic follows the display settings of the PS3. Change this if the picture looks too wide or too thin on every channel." },
@@ -897,12 +926,14 @@ static const char *set_name(int i, char *right, size_t rsz)
         n = strlen(right); app_screen_size(&w, &h);
         snprintf(right + n, rsz - n, w == h ? "%s%d%%" : "%s%d%% x %d%%", n ? ", " : "", w, h);
         break;
+    case S_SOUND: snprintf(right, rsz, "%s", silent() ? "" : "Volume "); n = strlen(right); vol_text(right + n, rsz - n); break;
+    case S_VOLUME: vol_text(right, rsz); break;
     case S_LOOK: snprintf(right, rsz, "%s, %s", themename[theme], accents[accent].name); break;
     case S_THEME: snprintf(right, rsz, "%s", themename[theme]); break;
     case S_LIGHT: time_text(right, rsz, light_from); break;
     case S_DARK: time_text(right, rsz, dark_from); break;
     case S_ACCENT: snprintf(right, rsz, "%s", accents[accent].name); break;
-    case S_ICONS: case S_ANIM: case S_SOUNDS: case S_AUTO: case S_CERT: snprintf(right, rsz, "%s", (i == S_ICONS ? opt_icons : i == S_ANIM ? opt_anim : i == S_SOUNDS ? opt_sounds : i == S_AUTO ? opt_update : net_insecure) ? "On" : "Off"); break;
+    case S_ICONS: case S_ANIM: case S_SOUNDS: case S_DB: case S_AUTO: case S_CERT: snprintf(right, rsz, "%s", (i == S_DB ? opt_db : i == S_ICONS ? opt_icons : i == S_ANIM ? opt_anim : i == S_SOUNDS ? opt_sounds : i == S_AUTO ? opt_update : net_insecure) ? "On" : "Off"); break;
     case S_REMOVE: if (sure) return "Press " I_CROSS "again to remove it"; break;
     case S_EDIT: return from_usb(&lists[one]) ? "Copy again from a USB drive" : lists[one].type == SRC_XTREAM ? "Change the login" : "Change the address";
     case S_UPDATES: case S_UPDATE:
@@ -967,6 +998,8 @@ static void set_value(int i, int step)
     case S_ACCENT: accent = wrapi(accent, step, NACCENT); break;
     case S_ANIM: opt_anim = !opt_anim; break;
     case S_SOUNDS: opt_sounds = !opt_sounds; break;
+    case S_VOLUME: vol_step(step); break;
+    case S_DB: vol_switch(); break;
     case S_TV: tv = wrapi(tv, step, NTV); break;
     case S_AUTO: opt_update = !opt_update; break;
     case S_CERT: net_insecure = !net_insecure; break;
@@ -1052,8 +1085,9 @@ static void next_shape(void)
 {
     int i;
     for (i = 0; i < NPIC; i++) { pic = wrapi(pic, 1, NPIC); if (same_as(pic) == pic) break; }
-    toast_until = now_us() + TOAST_TIME; tune_dirty = 1;
+    toast_until = now_us() + TOAST_TIME; tune_dirty = 1; toast_vol = 0;
 }
+static void louder(int d) { vol_step(d); toast_until = now_us() + TOAST_TIME * 2 / 3; tune_dirty = toast_vol = 1; }
 
 static void tune_close(void)
 {
@@ -1108,13 +1142,15 @@ static void press(unsigned k)
     int d = (k & K_DOWN ? 1 : 0) - (k & K_UP ? 1 : 0);
     if (fitting) { fit_input(k); return; }
     if (scr == SCR_PLAY) {
-        PlayerInfo p; int seek, shown = bar_wanted(now_us());
+        PlayerInfo p; int seek, n, shown = bar_wanted(now_us());
         player_info(&p);
         if (tuning && p.state == PL_ERROR) tune_close();
         if (tuning) { tune_input(k); return; }
         if (k & K_BACK) { stop_play(); return; }
         if ((k & K_R2) && p.state != PL_ERROR) { tuning = 1; tune_sel = 0; tune_t0 = now_us(); toast_until = 0; return; }
         if ((k & K_L2) && p.state != PL_ERROR) { next_shape(); return; }
+        n = play_kind == KIND_LIVE ? (k & K_RIGHT ? 1 : 0) - (k & K_LEFT ? 1 : 0) : -d;        /* films skip with left and right */
+        if (n) { louder(n); return; }
         if ((k & K_TRI) || (play_kind == KIND_LIVE && (k & K_OK) && p.state != PL_ERROR)) { if (shown) bar_hide(); else bar_show(); return; }
         if ((k & K_START) && play_kind == KIND_LIVE && p.state != PL_ERROR) { guide_open(&play); return; }
         bar_show();
@@ -1217,15 +1253,43 @@ static void press(unsigned k)
 static unsigned situation(void)
 {
     const int v[] = { scr, tab, col, page, psel[page], gsel[tab], isel[tab], finding, epsel, sched.sel, fav.gen, recent.gen, fitting, size_w, size_h, theme, accent, light_from, dark_from, tv,
-                      opt_anim, opt_sounds, opt_update, opt_icons, net_insecure };
+                      opt_anim, opt_sounds, vol, vol_db, opt_db, opt_update, opt_icons, net_insecure };
     unsigned h = 0; size_t i;
     for (i = 0; i < sizeof v / sizeof *v; i++) h = h * 1000003 + v[i];
     return h;
 }
 
+/* What the extra buttons of a remote control mean here, as buttons of the controller. */
+static unsigned remote(unsigned k)
+{
+    unsigned o = k & (K_PLAY - 1); PlayerInfo p; int live = play_kind == KIND_LIVE;
+    if (scr != SCR_PLAY) {
+        if (k & K_PLAY) o |= K_OK;
+        if (k & (K_REW | K_PREV | K_CH_UP)) o |= K_L1;
+        if (k & (K_FWD | K_NEXT | K_CH_DOWN)) o |= K_R1;
+        if (k & (K_MENU | K_HOME)) o |= K_SELECT;
+        return o;
+    }
+    player_info(&p);
+    if (k & (K_STOP | K_HOME)) { tune_close(); o |= K_BACK; }
+    if (k & K_INFO) o |= K_SELECT;
+    if (k & K_MENU) o |= K_TRI;
+    if (k & (live ? K_CH_UP | K_PREV : K_NEXT)) o |= K_R1;
+    if (k & (live ? K_CH_DOWN | K_NEXT : K_PREV)) o |= K_L1;
+    if (!live && !tuning && (k & K_REW)) o |= K_LEFT;
+    if (!live && !tuning && (k & K_FWD)) o |= K_RIGHT;
+    if (!tuning && ((k & K_PLAY) ? p.state == PL_ERROR || (!live && (p.paused || p.state == PL_ENDED)) : (k & K_PAUSE) && !live && p.state != PL_ERROR && p.state != PL_ENDED)) o |= K_OK;
+    if ((k & (live ? K_AUDIO : K_AUDIO | K_SUBS)) && p.state != PL_ERROR) {
+        if (!tuning) press(K_R2);
+        tune_sel = k & K_SUBS ? T_SUBS : T_DELAY; tune_t0 = now_us(); dirty = 1;
+    }
+    return o;
+}
+
 void app_input(unsigned k)
 {
     int watching = scr == SCR_PLAY; unsigned was;
+    if (k >= K_PLAY) k = remote(k);
     if (!k) return;
     dirty = 1; dead_end = 0; was = situation();
     press(k);
@@ -1699,10 +1763,26 @@ static void draw_tune(float fade)
     else buttons(&play_buttons, STRIP + 128, 18, I_LEFTRIGHT "Choose     " I_UPDOWN "Change     " I_CIRCLE "Done", I_SQUARE "Reset all");
 }
 
-/* The label at the top that names the shape of the picture. y: where its upper edge is. */
+/* The label at the top that names the shape of the picture, or shows the volume. y: where its upper edge is. */
+#define VOL_H 62
+static void draw_volume(int y)
+{
+    enum { X = TOAST_X + 100, W = 408, ZERO = W * -DB_MIN / (DB_MAX - DB_MIN) };
+    static float at; char t[32]; int n; float v = opt_db ? (vol_db - DB_MIN) / (float)(DB_MAX - DB_MIN) : vol / 100.f;
+    if (toast_v <= .15f) at = v;                    /* it only just appears */
+    glide(&at, v, .05f, .002f); n = (int)(at * W);
+    ui_fill(TOAST_X, y, TOAST_W, VOL_H, C_SURFACE); ui_fill(TOAST_X, y + VOL_H - 2, TOAST_W, 2, C_ACCDIM);
+    ui_text(TOAST_X + 28, y + 16, 26, silent() ? C_DIM : C_ACCTEXT, I_SOUND, 0);
+    ui_round(X, y + 25, W, 10, 5, C_LINE);
+    if (opt_db && n > ZERO) { if (n - ZERO > 9) ui_round(X, y + 25, n, 10, 5, 0xF2A33C); ui_round(X, y + 25, ZERO, 10, 5, C_ACCENT); }        /* louder than the original */
+    else if (n > 9) ui_round(X, y + 25, n, 10, 5, C_ACCENT);
+    if (opt_db) ui_fill(X + ZERO, y + 20, 2, 20, C_DIM);
+    vol_text(t, sizeof t); ui_text(TOAST_X + TOAST_W - 26 - ui_text_w(24, t), y + 17, 24, C_TEXT, t, 0);
+}
 static void draw_toast(int y)
 {
     char t[64];
+    if (toast_vol) { draw_volume(y + TOAST_H - VOL_H); return; }
     ui_fill(TOAST_X, y, TOAST_W, TOAST_H, C_SURFACE); ui_fill(TOAST_X, y + TOAST_H - 2, TOAST_W, 2, C_ACCENT);
     if (pic_w == 100 && pic_h == 100) snprintf(t, sizeof t, "%s", picname[pic]); else snprintf(t, sizeof t, "%s     %d%% x %d%%", picname[pic], pic_w, pic_h);
     ui_text(UI_W / 2 - ui_text_w(33, t) / 2, y + 12, 33, C_ACCTEXT, t, TOAST_W - 32);
@@ -1745,6 +1825,7 @@ static void draw_play(const PlayerInfo *p, int whole)
         time_text(t, sizeof t, now_min()); right -= ui_text_w(27, t); ui_text(right, STRIP + 20, 27, C_TEXT, t, 0); right -= 28;
         date_text(t, sizeof t, 0); ui_text(UI_W - 64 - ui_text_w(19, t), STRIP + 57, 19, C_DIM, t, 0);
     }
+    if (!st[0] && silent()) st = "Muted";
     ui_text(right - ui_text_w(22, st), STRIP + 24, 22, C_ACCTEXT, st, 0);
     a = since(play_t0, 220) * fade; ui_alpha(a);          /* a new channel's name fades in */
     icons_view(&play.icon, 1, 1, &v);
@@ -1766,15 +1847,15 @@ static void draw_play(const PlayerInfo *p, int whole)
     }
     ui_alpha(1);
     if (p->state == PL_ERROR) return;               /* the buttons are explained above already */
-    if (play_kind == KIND_LIVE) buttons(&play_buttons, STRIP + 128, 18, I_UPDOWN "Channel     " I_CIRCLE "Back", *item_id(&play) ? I_START "Guide     " I_SQUARE "Favourite     " I_L2 "Aspect ratio     " I_R2 "Picture and sound     " I_SELECT "Details     " I_TRI "Hide" : I_SQUARE "Favourite     " I_L2 "Aspect ratio     " I_R2 "Picture and sound     " I_SELECT "Details     " I_TRI "Hide");
+    if (play_kind == KIND_LIVE) buttons(&play_buttons, STRIP + 128, 18, I_UPDOWN "Channel     " I_LEFTRIGHT "Volume     " I_CIRCLE "Back", *item_id(&play) ? I_START "Guide     " I_SQUARE "Favourite     " I_L2 "Aspect ratio     " I_R2 "Picture and sound     " I_SELECT "Details     " I_TRI "Hide" : I_SQUARE "Favourite     " I_L2 "Aspect ratio     " I_R2 "Picture and sound     " I_SELECT "Details     " I_TRI "Hide");
     else {
         int on, pics; const char *right_side = player_subs(NULL, &on, &pics) ? I_L2 "Aspect ratio     " I_R2 "Picture, sound, subtitles     " I_SELECT "Details     " I_TRI "Hide" : I_L2 "Aspect ratio     " I_R2 "Picture and sound     " I_SELECT "Details     " I_TRI "Hide";
-        snprintf(t, sizeof t, I_CROSS "%s     " I_CIRCLE "Back     " I_LEFTRIGHT "Skip     " I_L1 I_R1 "5 min", p->paused ? "Play" : p->state == PL_ENDED ? "Close" : "Pause");
+        snprintf(t, sizeof t, I_CROSS "%s     " I_CIRCLE "Back     " I_LEFTRIGHT "Skip     " I_L1 I_R1 "5 min     " I_UPDOWN "Volume", p->paused ? "Play" : p->state == PL_ENDED ? "Close" : "Pause");
         buttons(&play_buttons, STRIP + 128, 18, t, right_side);
     }
 }
 
-int app_toast(void) { float v = toast_v; return (int)(v * v * (3 - 2 * v) * TOAST_H); }
+int app_toast(void) { float v = toast_v; return (int)(v * v * (3 - 2 * v) * (toast_vol ? VOL_H : TOAST_H)); }
 
 static int video_on_screen;
 static float bar_v;                             /* 0 = the bar is away, 1 = fully there */
@@ -1909,7 +1990,7 @@ void app_init(void)
     if (nlists) src = lists[cur]; else { scr = SCR_SETUP; page = PG_SETUP; }
     load_own();
     if (nlists) source_changed(1);
-    clock_tick(); look_update(1); player_subs_language(opt_subs);
+    vol_apply(); clock_tick(); look_update(1); player_subs_language(opt_subs);
     up_due = now_us() + 3000000;
 }
 

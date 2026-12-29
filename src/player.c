@@ -23,7 +23,8 @@
 #define JUMP      5000000LL
 #define NOPTS     AV_NOPTS_VALUE
 
-typedef struct Pkt { struct Pkt *next; AVPacket *p; int64_t pts, dts; int serial; } Pkt;
+/* change: from this piece on another decoder (sound) or filter (picture, may be none) is to be used */
+typedef struct Pkt { struct Pkt *next; AVPacket *p; int64_t pts, dts; int serial, change; AVCodecContext *actx; AVBSFContext *bsf; } Pkt;
 typedef struct { Pkt *head, *tail; int bytes, count; int64_t last; } Queue;
 
 static struct {
@@ -48,6 +49,7 @@ static struct {
     char vinfo[96], ainfo[96];
     /* sound */
     float ring[RING * 2]; int rd, fill; int64_t endpts;
+    float gain;                           /* what the user wants */
     int playing, paused, aserial;
     /* clock without sound */
     int64_t wpts, wtime;
@@ -101,20 +103,24 @@ void celltv_net_close(void *x) { Net *f = x; if (f->h) http_close(f->h); free(f-
 const char *celltv_net_url(void *x) { Net *f = x; return f->h ? http_url(f->h) : f->url ? f->url : ""; }
 
 /* ---- queues ---- */
-static void q_clear(Queue *q)
+static void pkt_free(Pkt *k) { av_packet_free(&k->p); avcodec_free_context(&k->actx); av_bsf_free(&k->bsf); free(k); }
+/* A change of decoder that is thrown away unused has to be made again: returns 1 then. */
+static int q_clear(Queue *q)
 {
-    Pkt *k, *n;
-    for (k = q->head; k; k = n) { n = k->next; av_packet_free(&k->p); free(k); }
+    Pkt *k, *n; int lost = 0;
+    for (k = q->head; k; k = n) { n = k->next; lost |= k->change; pkt_free(k); }
     memset(q, 0, sizeof *q);
+    return lost;
 }
-static void q_put(Queue *q, AVPacket *p, int64_t pts, int64_t dts, int serial)
+static Pkt *q_put(Queue *q, AVPacket *p, int64_t pts, int64_t dts, int serial)
 {
-    Pkt *k = malloc(sizeof *k);
-    if (!k) { av_packet_free(&p); return; }
-    k->next = NULL; k->p = p; k->pts = pts; k->dts = dts; k->serial = serial;
+    Pkt *k = calloc(1, sizeof *k);
+    if (!k) { av_packet_free(&p); return NULL; }
+    k->p = p; k->pts = pts; k->dts = dts; k->serial = serial;
     if (q->tail) q->tail->next = k; else q->head = k;
     q->tail = k; q->bytes += p->size + 200; q->count++;
     if (pts != NOPTS) q->last = pts;
+    return k;
 }
 static Pkt *q_get(Queue *q)
 {
@@ -125,8 +131,6 @@ static Pkt *q_get(Queue *q)
     mutex_unlock(P.m);
     return k;
 }
-static void pkt_free(Pkt *k) { av_packet_free(&k->p); free(k); }
-
 static void set_state(int st, const char *fmt, const char *arg)
 {
     mutex_lock(P.m);
@@ -137,6 +141,7 @@ static void set_state(int st, const char *fmt, const char *arg)
 }
 
 /* ---- sound ---- */
+static float within(float v) { return v > 1 ? 1 : v < -1 ? -1 : v; }
 static void ring_write(const float *s, int n, int64_t endpts, int serial)
 {
     while (n > 0 && !P.threads_stop && serial == P.serial) {
@@ -157,10 +162,32 @@ static void ring_write(const float *s, int n, int64_t endpts, int serial)
     }
 }
 
+void player_volume(float gain) { mutex_lock(P.m); P.gain = gain; mutex_unlock(P.m); }
+
+/* Above the normal volume, loud parts would be cut off, which sounds harsh. They are turned down instead, at
+ * once, and slowly up again. */
+static void loudness(float *o, int n, float gain)
+{
+    static float now = 1; float to = gain, top = 0, step; int i, m = n < 64 ? n : 64;
+    if (gain == 1 && now == 1) return;
+    if (gain > 1) {
+        for (i = 0; i < n * 2; i++) { float v = fabsf(o[i]); if (v > top) top = v; }
+        if (top * to > 1) to = 1 / top;
+        if (to > now && to - now > now * .02f) to = now * 1.02f + .0001f;        /* some 200 ms for all of it */
+    }
+    step = (to - now) / m;                          /* never in one step: that would click */
+    for (i = 0; i < n; i++) {
+        if (i < m) now += step;
+        o[i * 2] = within(o[i * 2] * now); o[i * 2 + 1] = within(o[i * 2 + 1] * now);
+    }
+    now = to;
+}
+
 void player_audio_pull(float *o, int n)
 {
-    int k = 0;
+    int k = 0; float gain;
     mutex_lock(P.m);
+    gain = P.gain;
     if (P.active && P.playing && !P.paused && P.has_a) {
         k = n < P.fill ? n : P.fill;
         if (k) {
@@ -174,6 +201,7 @@ void player_audio_pull(float *o, int n)
     }
     mutex_unlock(P.m);
     if (k < n) memset(o + k * 2, 0, (n - k) * 8);
+    if (k) loudness(o, n, gain);
     sounds_mix(o, n, k > 0);
 }
 
@@ -192,7 +220,6 @@ static void mix_channel(float *o, const AVFrame *f, int ch, float l, float r)
 }
 
 typedef struct { float l, r; double pos; float *mix, *out; int mixcap, cap; } Resamp;
-static float within(float v) { return v > 1 ? 1 : v < -1 ? -1 : v; }
 
 /* Any layout to stereo at 48 kHz, linear interpolation. Returns frames in r->out. */
 static int convert(Resamp *r, const AVFrame *f)
@@ -243,6 +270,7 @@ static void audio_thread(void *arg)
         int r;
         if (!k) { if (P.eof) P.adone = 1; sleep_us(4000); continue; }
         P.adone = 0;
+        if (k->change) { avcodec_free_context(&P.actx); P.actx = k->actx; k->actx = NULL; }
         if (k->serial != serial) {
             avcodec_flush_buffers(P.actx); serial = k->serial; next = NOPTS;
             mutex_lock(P.m);
@@ -260,6 +288,11 @@ static void audio_thread(void *arg)
             n = convert(&rs, f);
             if (pts == NOPTS) pts = next;
             if (pts == NOPTS) { av_frame_unref(f); continue; }
+            /* where sound is missing it stays silent, so that the clock keeps in step with what is heard */
+            if (next != NOPTS && pts - next > 30000 && pts - next < 3000000) {
+                static const float none[960]; int left = (int)((pts - next) * RATE / 1000000), c;
+                for (; left > 0; left -= c) { c = left < 480 ? left : 480; ring_write(none, c, pts - (int64_t)(left - c) * 1000000 / RATE, serial); }
+            }
             next = pts + (int64_t)f->nb_samples * 1000000 / f->sample_rate;
             av_frame_unref(f);
             ring_write(rs.out, n, next, serial);
@@ -295,6 +328,7 @@ static struct {
     int started;                        /* a full picture went in since the last start */
     unsigned pps[8];                    /* picture settings (PPS) seen, one bit each */
     uint8_t set[2048]; int nset;        /* the latest SPS and PPS, to repeat at a start */
+    uint8_t sps[256]; int nsps, other;  /* the SPS in use; another one came, so the decoder has to start anew */
     int skipped;
 } H;
 
@@ -328,7 +362,13 @@ static int au_ok(const uint8_t *d, int n, int key, int *need)
         if (t == 7 || t == 8) {
             const uint8_t *z = q ? q - 3 : e; int len = (int)(z - p);
             Bits b = { p + 1, z, 0 };
-            if (t == 7) { if (!sps) { H.nset = 0; memset(H.pps, 0, sizeof H.pps); } sps = 1; }
+            if (t == 7) {
+                if (!sps) {
+                    H.nset = 0; memset(H.pps, 0, sizeof H.pps);
+                    if (len <= (int)sizeof H.sps && (len != H.nsps || memcmp(H.sps, p, len))) { H.other = H.nsps > 0; memcpy(H.sps, p, len); H.nsps = len; }
+                }
+                sps = 1;
+            }
             else { unsigned id = ue(&b); if (id < 256) H.pps[id >> 5] |= 1u << (id & 31); pps = 1; }
             if (H.nset + len + 4 <= (int)sizeof H.set) { memcpy(H.set + H.nset, "\0\0\0\1", 4); memcpy(H.set + H.nset + 4, p, len); H.nset += len + 4; }
         } else if (t == 1 || t == 5) {
@@ -352,6 +392,8 @@ static void video_one(uint8_t *d, int n, int64_t pts, int64_t dts, int serial, i
 {
     int need;
     if (!au_ok(d, n, key, &need)) { H.skipped++; return; }
+    /* another size or format, for instance in advertisements: first all pictures of the old one have to come out */
+    if (H.other) { vdec_drain(P.vd); H.other = 0; }
     if (H.skipped) { LOG("left out %d unusable pieces of video", H.skipped); H.skipped = 0; }
     if (need) {
         uint8_t *b = malloc(H.nset + n);
@@ -374,6 +416,7 @@ static void video_thread(void *arg)
             sleep_us(3000); continue;
         }
         P.vdone = 0;
+        if (k->change) { av_bsf_free(&P.bsf); P.bsf = k->bsf; k->bsf = NULL; }
         if (k->serial != serial) { if (serial >= 0) vdec_flush(P.vd); if (P.bsf) av_bsf_flush(P.bsf); serial = k->serial; H.started = 0; waited = 0; }
         /* the decoder needs a key picture to start; some channels never mark one, so do not wait forever */
         /* and leave out damaged pictures, unless they are key pictures, which are worth a try */
@@ -547,6 +590,26 @@ static int take_playlist(Http *h, char *url, char **text)
     else free(t);                                  /* FFmpeg reads it again, whole */
     http_close(h);
     return 1;
+}
+
+/* For FFmpeg: the list of the channel has died. Its own address may lead to a new one. */
+static const char *g_channel;
+int celltv_net_live(void) { return P.live; }
+int celltv_net_again(int two, char **picture, char **sound)
+{
+    char err[200], *url, *text = NULL, *l, *save; Http *h;
+    if (!g_channel || P.dash || !(url = malloc(ADDR))) return -1;
+    snprintf(url, ADDR, "%s", g_channel);
+    if ((h = http_open(url, P.headers, 0, 0, HTTP_KEEP, &P.abort, NULL, err, sizeof err))) {
+        if (!take_playlist(h, url, &text)) http_close(h);
+        else if (!text || !strstr(text, "#EXT-X-STREAM-INF")) { if (!two) *picture = av_strdup(url); }
+        else if (two) for (l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {       /* see TWO_STREAMS */
+            if (*l != '#') *picture = av_strdup(l);
+            else if (attr(l, "URI", url, ADDR)) *sound = av_strdup(url);
+        }
+    } else if (!P.abort) LOG("no new list: %s", err);
+    free(text); free(url);
+    return *picture && (!two || *sound) ? 0 : -1;
 }
 
 static const char *host_name(const char *url, char *o, size_t n)
@@ -730,29 +793,57 @@ static void find_subs(AVFormatContext *f)
     if (P.nsub || P.sub_pics) LOG("subtitles: %d as text, %d as pictures", P.nsub, P.sub_pics);
 }
 
+static AVCodecContext *sound_decoder(const AVCodecParameters *c)
+{
+    const AVCodec *d = avcodec_find_decoder(c->codec_id);
+    AVCodecContext *x = d ? avcodec_alloc_context3(d) : NULL;
+    if (!x) return NULL;
+    avcodec_parameters_to_context(x, c); x->pkt_timebase = AV_TIME_BASE_Q;
+    if (avcodec_open2(x, d, NULL) < 0) avcodec_free_context(&x);
+    return x;
+}
+
+/* H.264 out of MP4 has to be put into another form for the decoder. Returns -1 if that is not possible. */
+static int picture_filter(const AVStream *s, AVBSFContext **o)
+{
+    const AVCodecParameters *c = s->codecpar; const AVBitStreamFilter *b;
+    *o = NULL;
+    if (c->codec_id != AV_CODEC_ID_H264 || c->extradata_size <= 4 || c->extradata[0] != 1) return 0;
+    if (!(b = av_bsf_get_by_name("h264_mp4toannexb")) || av_bsf_alloc(b, o) < 0) return -1;
+    avcodec_parameters_copy((*o)->par_in, c);
+    (*o)->time_base_in = s->time_base;
+    if (av_bsf_init(*o) < 0) { av_bsf_free(o); return -1; }
+    return 0;
+}
+
+/* What the decoders in use were made for. A channel can change that at any time, for instance in advertisements. */
+typedef struct { int codec, n; uint8_t *extra; } Made;
+static void made_for(Made *m, const AVCodecParameters *c)
+{
+    av_freep(&m->extra); m->codec = c->codec_id; m->n = c->extradata_size;
+    if (m->n > 0 && !(m->extra = av_memdup(c->extradata, m->n))) m->n = 0;
+}
+static int made_differs(const Made *m, const AVCodecParameters *c)
+{
+    /* a transport stream carries the details along with the data, and here they come and go */
+    int mp4 = c->extradata_size > 0 && (c->codec_type == AVMEDIA_TYPE_AUDIO || c->extradata[0] == 1), was = m->n > 0 && (c->codec_type == AVMEDIA_TYPE_AUDIO || m->extra[0] == 1);
+    return m->codec != c->codec_id || mp4 != was || (mp4 && (m->n != c->extradata_size || memcmp(m->extra, c->extradata, m->n)));
+}
+
 static int setup(AVFormatContext *f, int vi, int ai, char *err, size_t esz)
 {
     P.vinfo[0] = P.ainfo[0] = 0;
     if (ai >= 0) {
         AVCodecParameters *c = f->streams[ai]->codecpar;
-        const AVCodec *d = avcodec_find_decoder(c->codec_id);
-        P.actx = avcodec_alloc_context3(d);
-        if (P.actx) avcodec_parameters_to_context(P.actx, c);
-        if (P.actx) P.actx->pkt_timebase = AV_TIME_BASE_Q;
-        if (!P.actx || avcodec_open2(P.actx, d, NULL) < 0) { avcodec_free_context(&P.actx); ai = -1; }
+        if (!(P.actx = sound_decoder(c))) ai = -1;
+        else if (!c->sample_rate) snprintf(P.ainfo, sizeof P.ainfo, "%s", avcodec_get_name(c->codec_id));
         else snprintf(P.ainfo, sizeof P.ainfo, "%s %d Hz, %d ch", avcodec_get_name(c->codec_id), c->sample_rate, c->channels);
     }
     if (vi >= 0) {
         AVCodecParameters *c = f->streams[vi]->codecpar;
         VDecOut o = { frame_get, frame_put, NULL };
         P.mpeg2 = c->codec_id == AV_CODEC_ID_MPEG2VIDEO;
-        if (!P.mpeg2 && c->extradata_size > 4 && c->extradata[0] == 1) {
-            const AVBitStreamFilter *b = av_bsf_get_by_name("h264_mp4toannexb");
-            if (!b || av_bsf_alloc(b, &P.bsf) < 0) { snprintf(err, esz, "Out of memory."); return -1; }
-            avcodec_parameters_copy(P.bsf->par_in, c);
-            P.bsf->time_base_in = f->streams[vi]->time_base;
-            if (av_bsf_init(P.bsf) < 0) { snprintf(err, esz, "This video's header is damaged."); return -1; }
-        }
+        if (picture_filter(f->streams[vi], &P.bsf)) { snprintf(err, esz, "This video's header is damaged."); return -1; }
         P.vd = vdec_open(P.mpeg2, &o, err, esz);
         if (!P.vd) return -1;
         snprintf(P.vinfo, sizeof P.vinfo, "%s", avcodec_get_name(c->codec_id));
@@ -764,21 +855,27 @@ static int setup(AVFormatContext *f, int vi, int ai, char *err, size_t esz)
     return 0;
 }
 
-static void run_session(char *url)
+/* Returns 1 if the channel has to be opened again from the beginning, as it has become something else. */
+static int run_session(char *url)
 {
     AVFormatContext *f;
     Thread *ta = NULL, *tv = NULL;
     AVPacket *p = av_packet_alloc();
     char err[256] = "";
-    int vi, ai, tries = 0, vi2, ai2, used, heap;
-    int64_t good = now_us();
+    int vi, ai, tries = 0, vi2, ai2, used, heap, again = 0, known = 0, astale = 0, vstale = 0;
+    int64_t good = now_us(), begun = good, other = 0;
+    Made am = {0}, vm = {0};
 
+    g_channel = P.live ? url : NULL;
     plat_memory(&used, &heap);
     LOG("memory: %d kB used of %d kB", used, heap);
     f = P.abort ? NULL : open_input(url, err, sizeof err);
     if (!f || !p) { if (!P.abort) set_state(PL_ERROR, "%s", f ? "Out of memory." : err); goto out; }
     if (choose(f, &vi, &ai, err, sizeof err) || setup(f, vi, ai, err, sizeof err)) { if (!P.abort) { LOG("cannot play: %s", err); set_state(PL_ERROR, "%s", err); } goto out; }
     find_subs(f);
+    if (P.has_a) made_for(&am, f->streams[ai]->codecpar);
+    if (P.has_v) made_for(&vm, f->streams[vi]->codecpar);
+    known = f->nb_streams;
     mutex_lock(P.m);
     P.t0 = f->start_time == NOPTS ? 0 : f->start_time;
     P.dur = f->duration == NOPTS || P.live ? 0 : f->duration;
@@ -803,7 +900,7 @@ static void run_session(char *url)
             if (av_seek_frame(f, -1, to, AVSEEK_FLAG_BACKWARD) >= 0) {
                 subs_clear();
                 mutex_lock(P.m);
-                q_clear(&P.a); q_clear(&P.v);
+                astale |= q_clear(&P.a); vstale |= q_clear(&P.v);
                 P.serial++; P.eof = P.adone = P.vdone = 0; P.playing = 0; P.wpts = to;
                 if (!P.abort) P.state = PL_BUFFERING;
                 mutex_unlock(P.m);
@@ -813,20 +910,39 @@ static void run_session(char *url)
         /* full, but with one of the two missing: they arrive too far apart */
         stuck = P.live && total > QHARD && ((P.has_a && !P.a.count) || (P.has_v && !P.v.count)) && now_us() - good > 3000000;
         if (P.eof || (total > QHARD && !stuck) || (total > QMAX && (!P.has_a || P.a.count) && (!P.has_v || P.v.count))) { sleep_us(10000); continue; }
-        if (stuck) { LOG("sound and picture are too far apart"); mutex_lock(P.m); q_clear(&P.a); q_clear(&P.v); mutex_unlock(P.m); r = AVERROR_INVALIDDATA; }
+        if (stuck) { LOG("sound and picture are too far apart"); mutex_lock(P.m); astale |= q_clear(&P.a); vstale |= q_clear(&P.v); mutex_unlock(P.m); r = AVERROR_INVALIDDATA; }
         else r = av_read_frame(f, p);
         if (r >= 0) {
             AVStream *s = f->streams[p->stream_index]; int v = p->stream_index == vi && P.has_v, a = p->stream_index == ai && P.has_a;
             AVPacket *o = v || a ? own_copy(p) : NULL;
             int64_t pts = p->pts == NOPTS ? NOPTS : av_rescale_q(p->pts, s->time_base, AV_TIME_BASE_Q);
             int64_t dts = p->dts == NOPTS ? NOPTS : av_rescale_q(p->dts, s->time_base, AV_TIME_BASE_Q);
-            good = now_us(); tries = 0;
+            AVCodecContext *actx = NULL; AVBSFContext *bsf = NULL; int change = 0;
+            good = now_us();
+            if (v || a) { tries = 0; if (v || !P.has_v) other = 0; }
+            /* the channel went on with another track than the one that is played */
+            else if (P.live && p->stream_index >= known && s->codecpar->codec_type == (P.has_v ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO)) {
+                if (!other) other = good;
+                if (good - other > 1500000 && !(P.has_v ? P.v.count : P.a.count)) { LOG("the channel changed its tracks"); av_packet_unref(p); other = 0; r = AVERROR_INVALIDDATA; goto reopen; }
+            }
+            if (o && v && s->codecpar->codec_id != vm.codec) { LOG("the picture is now %s", avcodec_get_name(s->codecpar->codec_id)); again = 1; av_packet_free(&o); av_packet_unref(p); break; }
+            if (o && v && (vstale || made_differs(&vm, s->codecpar)) && !picture_filter(s, &bsf)) { change = 1; vstale = 0; made_for(&vm, s->codecpar); }
+            if (o && a && (astale || made_differs(&am, s->codecpar)) && (actx = sound_decoder(s->codecpar))) {
+                change = 1; astale = 0; made_for(&am, s->codecpar);
+                LOG("the sound is now %s", avcodec_get_name(s->codecpar->codec_id));
+            }
             if (s->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE && pts != NOPTS) {
                 int i;
                 for (i = 0; i < P.nsub; i++) if (P.sub_stream[i] == p->stream_index)
                     subs_add(i, sub_kind(s->codecpar->codec_id), p->data, p->size, pts, av_rescale_q(p->duration, s->time_base, AV_TIME_BASE_Q));
             }
-            if (o) { mutex_lock(P.m); q_put(v ? &P.v : &P.a, o, pts, dts, P.serial); mutex_unlock(P.m); }
+            if (o) {
+                Pkt *k;
+                mutex_lock(P.m);
+                if ((k = q_put(v ? &P.v : &P.a, o, pts, dts, P.serial))) { k->change = change; k->actx = actx; k->bsf = bsf; actx = NULL; bsf = NULL; }
+                mutex_unlock(P.m);
+                avcodec_free_context(&actx); av_bsf_free(&bsf);
+            }
             av_packet_unref(p);
             continue;
         }
@@ -834,6 +950,7 @@ static void run_session(char *url)
         if (P.abort) break;
         if (!P.live) { P.eof = 1; continue; }
         /* live channels should never end: connect again, a few times */
+reopen:
         LOG("live stream dropped (%d), reconnecting", r);
         avformat_close_input(&f);
         while (!P.abort && !f) {
@@ -841,10 +958,17 @@ static void run_session(char *url)
             if (++tries > 6 || now_us() - good > 60000000LL) { set_state(PL_ERROR, "The channel stopped sending. %s", err); goto out; }
             for (w = 0; w < tries * 5 && !P.abort; w++) sleep_us(100000);
             if (!P.abort) f = open_input(url, err, sizeof err);
+            /* between two parts of a channel there can be a moment without picture or sound: ask once more */
+            if (f && (choose(f, &vi2, &ai2, err, sizeof err) || (vi2 < 0 && P.has_v) || (ai2 < 0 && P.has_a))) {
+                LOG("incomplete: %s", err[0] ? err : vi2 < 0 ? "no picture" : "no sound");
+                /* it really is something else now */
+                if (tries >= 3 && (vi2 >= 0 || ai2 >= 0) && now_us() - begun > 10000000) { again = 1; break; }
+                avformat_close_input(&f);
+            }
         }
-        if (!f) break;
-        if (choose(f, &vi2, &ai2, err, sizeof err) || (vi2 < 0) != (vi < 0)) { set_state(PL_ERROR, "%s", err[0] ? err : "The channel changed its format."); goto out; }
-        vi = vi2; ai = ai2;
+        if (!f || again) break;
+        vi = vi2; ai = ai2; known = f->nb_streams;
+        if (P.has_v && f->streams[vi]->codecpar->codec_id != vm.codec) { again = 1; break; }
         mutex_lock(P.m); P.serial++; P.playing = 0; mutex_unlock(P.m);
     }
 out:
@@ -862,37 +986,50 @@ out:
     if (P.actx) avcodec_free_context(&P.actx);
     if (f) avformat_close_input(&f);
     dash_close(P.dash); P.dash = NULL;
-    av_packet_free(&p);
+    av_packet_free(&p); av_freep(&am.extra); av_freep(&vm.extra);
+    return again && !P.abort;
 }
 
 static void session_thread(void *arg)
 {
     static char spec[4096], url[4096];
+    int again = 0;
     while (!P.quit) {
         int go = 0;
         mutex_lock(P.m);
-        if (P.pending) {
+        if (P.pending || (again && !P.abort)) {
+            if (P.pending) snprintf(spec, sizeof spec, "%s", P.spec);
             P.pending = 0; go = 1; P.abort = 0;
-            snprintf(spec, sizeof spec, "%s", P.spec);
             P.eof = P.adone = P.vdone = P.seek_req = P.seekable = P.playing = 0;
             P.vinfo[0] = P.ainfo[0] = 0; P.pieces = 0;
             P.serial++; P.shown = P.dropped = P.fps_n = 0; P.fps = 0; P.fps_t = now_us();
             P.state = PL_OPENING; P.t0 = P.dur = 0; P.endpts = P.wpts = 0;
         }
         mutex_unlock(P.m);
-        if (go) { url_split_headers(spec, url, sizeof url, P.headers, sizeof P.headers); run_session(url); }
+        again = 0;
+        if (go) { url_split_headers(spec, url, sizeof url, P.headers, sizeof P.headers); again = run_session(url); }
         else sleep_us(5000);
     }
     P.gone = 1;
 }
 
-static void quiet(void *a, int level, const char *f, va_list v) { }
+/* A damaged channel causes hundreds of messages a second that nobody sees. Only our own additions to FFmpeg
+ * may speak, and not without end. */
+static void quiet(void *a, int level, const char *f, va_list v)
+{
+    static int64_t t; static int n; char s[200];
+    if (strncmp(f, "CellTV: ", 8)) return;
+    if (now_us() - t > 60000000) { t = now_us(); n = 0; }
+    if (++n > 20) return;
+    vsnprintf(s, sizeof s, f + 8, v); s[strcspn(s, "\n")] = 0;
+    LOG("%s", s);
+}
 
 int player_init(void)
 {
-    P.m = mutex_new(); P.sub_on = -1; subs_init();
+    P.m = mutex_new(); P.sub_on = -1; P.gain = 1; subs_init();
     if (frames_alloc(P.f, NFRAMES)) return -1;
-    av_log_set_callback(quiet);         /* a damaged channel causes hundreds of messages a second that nobody sees */
+    av_log_set_callback(quiet);
     /* damaged data can ask for absurd amounts; the heap never gives memory back to the system */
     av_max_alloc(16 << 20);
     P.session = thread_start(session_thread, NULL, 1, "session");

@@ -116,6 +116,9 @@ int main(int c, char **v)
         else if (!strncmp(v[i], "wait:", 5)) run(atof(v[i] + 5));
         else if (!strncmp(v[i], "shot:", 5)) { run(.05); shot(v[i] + 5); }
         else if (!strncmp(v[i], "film:", 5)) { unsigned b = 0; size_t j; for (j = 0; j < sizeof km / sizeof *km; j++) if (km[j].k == v[i][strlen(v[i]) - 1]) b = km[j].b; film(v[i] + 5, b); }
+        else if (!strncmp(v[i], "play:", 5)) player_play(v[i] + 5, 0, 0);         /* a film from any address */
+        else if (!strncmp(v[i], "seek:", 5)) player_seek((int64_t)(atof(v[i] + 5) * 1e6));
+        else if (!strncmp(v[i], "remote:", 7)) { app_input(remote_key(strtol(v[i] + 7, NULL, 16))); run(.04); }        /* a button of the BD remote control */
         else if (!strcmp(v[i], "memory")) { int used, heap; plat_memory(&used, &heap); printf("  memory: %d kB used\n", used); }
         else if (!strcmp(v[i], "idle")) { run(1); drawn = 0; run(2); printf("  idle: %d pictures drawn in 2 s\n", drawn); }
         else if (!strncmp(v[i], "damage:", 7)) damage(v[i] + 7);

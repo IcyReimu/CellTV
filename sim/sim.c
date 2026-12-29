@@ -205,6 +205,9 @@ static u64 i_sysUtilRegisterCallbackEx(u64 s, u64 o, u64 u) { cbopd = o; cbusr =
 static u64 i_sysUtilCheckCallback(void) { while (evr < evw) { int e = ev[evr++ & 31]; cb3(cbopd, e, 0, cbusr, 0); } return 0; }
 static u64 i_ioPadGetInfo(u64 p) { memset(P(p), 0, 12 + 127 * 5); W32(p, 7); W32(p + 4, 1); ((u8 *)P(p))[12 + 127 * 4] = 1; return 0; }
 static u64 i_ioPadGetData(u64 n, u64 p) { u16 *b = P(p + 4); if (n) return 0x80121107; memset(P(p), 0, 132); W32(p, 24); b[2] = btn & 0xff; b[3] = btn >> 8; b[4] = b[5] = b[6] = b[7] = 0x80; return 0; }
+static volatile int remote = -1;                /* the BD remote control on port 1: the button that is down, 0xFF: none, -1: not there */
+static u64 i_ioPadGetInfo2(u64 p) { memset(P(p), 0, 12 + 7 * 16); W32(p, 7); W32(p + 4, 1 + (remote >= 0)); W32(p + 12, 1); W32(p + 12 + 4, remote >= 0); W32(p + 12 + 7 * 12 + 4, 4); return 0; }
+static u64 i_ioPadGetDataExtra(u64 n, u64 t, u64 p) { static int was = -1; u16 *b = P(p + 4); if (n != 1 || remote < 0) return 0x80121107; W32(t, 4); memset(P(p), 0, 132); if (remote != was) { was = remote; W32(p, 26); b[24] = 1; b[25] = was; } return 0; }
 static u64 i_oskLoadAsync(u64 c, u64 p, u64 in) { u16 *t = P(R32(in)); char b[200]; int i; if (!R32(in) || !R32(in + 4) || (s32)R32(in + 8) > 512) return 0x8002b502; if (oskopen) return 0x8002b101; for (i = 0; i < 199 && t[i]; i++) b[i] = t[i]; b[i] = 0; say("KEYBOARD opens: %s", b); oskopen = 1; event(0x502); return 0; }
 static u64 i_oskUnloadAsync(u64 r) { char *s = atyped < ntyped ? typed[atyped++] : NULL; u16 *o = P(R32(r + 8)); int i, n = R32(r + 4); if (!s) W32(r, 1); else { for (i = 0; s[i] && i < n; i++) o[i] = s[i]; o[i] = 0; W32(r, 0); } say("KEYBOARD returns %s", s ? "text" : "cancel"); oskopen = 0; event(0x504); return 0; }
 static u64 i_oskAbort(void) { return 0; }
@@ -238,7 +241,7 @@ typedef u64 (*Fn)();
 #define I(n) { #n, (Fn)i_##n }
 static u64 i_sysUtilGetSystemParamInt(u64 id, u64 v) { W32(v, 1); return 0; }      /* 24 hours, day before month */
 static struct { const char *n; Fn f; } impl[] = { I(sysUtilGetSystemParamInt), I(sysLwMutexCreate), I(sysLwMutexDestroy), I(sysLwMutexLock), I(sysLwMutexTryLock), I(sysLwMutexUnlock), I(sysMMapperAllocateMemory), I(sysMMapperUnmapMemory), I(sysMMapperFreeMemory), I(sysThreadCreateEx), I(sysThreadExit), I(sysProcessExit), I(sysThreadGetId), I(gcmInitBodyEx), I(gcmGetControlRegister), I(gcmGetLabelAddress), I(gcmGetConfiguration), I(gcmMapMainMemory), I(gcmAddressToOffset), I(gcmSetDisplayBuffer), I(gcmSetFlip), I(videoGetState), I(videoGetResolution),
- I(audioPortOpen), I(audioGetPortConfig), I(audioCreateNotifyEventQueue), I(audioSetNotifyEventQueue), I(audioPortStart), I(sysUtilRegisterCallbackEx), I(sysUtilCheckCallback), I(ioPadGetInfo), I(ioPadGetData), I(oskLoadAsync), I(oskUnloadAsync), I(oskAbort), I(sysGetRandomNumber),
+ I(audioPortOpen), I(audioGetPortConfig), I(audioCreateNotifyEventQueue), I(audioSetNotifyEventQueue), I(audioPortStart), I(sysUtilRegisterCallbackEx), I(sysUtilCheckCallback), I(ioPadGetInfo), I(ioPadGetData), I(ioPadGetInfo2), I(ioPadGetDataExtra), I(oskLoadAsync), I(oskUnloadAsync), I(oskAbort), I(sysGetRandomNumber),
  I(netErrnoLoc), I(netHErrnoLoc), I(netSocket), I(netConnect), I(netSend), I(netRecv), I(netPoll), I(netClose), I(netShutdown), I(netSetSockOpt), I(netGetSockOpt), I(netGetHostByName), I(netFreethreadContext),
 #ifdef VDEC
  VDEC_IMPL
@@ -268,6 +271,7 @@ static void *play(void *x)
             for (j = 1; (int)j < n; j++) printf(" +%d", (int)(filmt[j] - filmt[0]) / 1000);
             printf(" ms: %s\n", s + 6);
         }
+        else if (!strncmp(s, "remote:", 7)) { if (remote < 0) { remote = 0xff; usleep(200000); } remote = strtol(s + 7, NULL, 16); usleep(strchr(s, '+') ? 1500000 : 120000); remote = 0xff; usleep(120000); }
         else if (!strcmp(s, "done")) { usleep(200000); event(0x503); usleep(400000); }
         else if (!strcmp(s, "sound")) { say("loudness %.1f", loud); loud = 0; }
         else for (; *s; s++) { size_t j; for (j = 0; j < sizeof k / sizeof *k; j++) if (k[j].c == *s) { btn = k[j].b; usleep(120000); btn = 0; usleep(120000); } }

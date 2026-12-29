@@ -126,10 +126,28 @@ index 0000000..5469236
 +P(celltvhttp, "http");
 +P(celltvhttps, "https");
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index 1b9f7d9..cec3122 100644
+index 1b9f7d9..12560f5 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
-@@ -129,6 +129,7 @@ struct playlist {
+@@ -73,10 +73,17 @@ struct segment {
+     char *key;
+     enum KeyType key_type;
+     uint8_t iv[16];
++    int splice;                /* CellTV: another recording begins here (EXT-X-DISCONTINUITY) */
++    int64_t when;              /* the time of day it begins, in milliseconds, or 0 */
+     /* associated Media Initialization Section, treated as a segment */
+     struct segment *init_section;
+ };
+ 
++/* CellTV: asks the channel's own address for its list again, and sets the address of that (av_malloc). two: for
++ * lists of picture and sound apart from each other. Negative if there is none like that. */
++extern int celltv_net_again(int two, char **picture, char **sound);
++extern int celltv_net_live(void);           /* a channel, not a film */
++
+ struct rendition;
+ 
+ enum PlaylistType {
+@@ -129,6 +136,7 @@ struct playlist {
      unsigned int init_sec_buf_size;
      unsigned int init_sec_data_len;
      unsigned int init_sec_buf_read_offset;
@@ -137,7 +155,7 @@ index 1b9f7d9..cec3122 100644
  
      char key_url[MAX_URL_SIZE];
      uint8_t key[16];
-@@ -149,6 +150,10 @@ struct playlist {
+@@ -149,6 +157,29 @@ struct playlist {
      int seek_flags;
      int seek_stream_index; /* into subdemuxer stream array */
  
@@ -145,10 +163,37 @@ index 1b9f7d9..cec3122 100644
 +     * advertisements begin, and not at the same moment in every playlist; mix_time runs on evenly. */
 +    int64_t mix_last, mix_time;
 +
++    /* CellTV: a channel can be put together from several recordings, for instance when advertisements begin.
++     * Clock, track numbers and formats may all be different then, so each gets a demuxer of its own. Its
++     * tracks go out as the ones that were there before, and its clock goes on where the last one stopped. */
++    int splice;                /* the demuxer has to be replaced */
++    int started;               /* it has got something of a segment */
++    int spliced;               /* its clock is not the original one */
++    int live;                  /* the list grows */
++    int64_t shift, shift_before, out_end;   /* microseconds */
++    char *last_url;            /* of the segment that was opened last */
++    enum KeyType last_key;
++    int64_t last_end;          /* the time of day it ended, or 0 */
++    int ended;                 /* the list claims to be complete */
++    int gone;                  /* given up */
++    char *next_url;            /* a new list to change over to */
++    int renewals;              /* so often a new list was needed */
++    int64_t last_got;          /* when the list with the last segment was loaded */
++    AVStream **own;            /* all main streams ever made for this playlist */
++    int n_own;
++
      /* Renditions associated with this playlist, if any.
       * Alternative rendition playlists have a single rendition associated
       * with them, and variant main Media Playlists may have
-@@ -257,6 +262,7 @@ static void free_playlist_list(HLSContext *c)
+@@ -252,11 +283,15 @@ static void free_playlist_list(HLSContext *c)
+         free_segment_list(pls);
+         free_init_section_list(pls);
+         av_freep(&pls->main_streams);
++        av_freep(&pls->own);
++        av_freep(&pls->last_url);
++        av_freep(&pls->next_url);
+         av_freep(&pls->renditions);
+         av_freep(&pls->id3_buf);
          av_dict_free(&pls->id3_initial);
          ff_id3v2_free_extra_meta(&pls->id3_deferred_extra);
          av_freep(&pls->init_sec_buf);
@@ -156,15 +201,126 @@ index 1b9f7d9..cec3122 100644
          av_packet_free(&pls->pkt);
          av_freep(&pls->pb.buffer);
          ff_format_io_close(c->ctx, &pls->input);
-@@ -312,6 +318,7 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
+@@ -312,6 +347,8 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
          return NULL;
      }
      pls->seek_timestamp = AV_NOPTS_VALUE;
 +    pls->mix_last = AV_NOPTS_VALUE;
++    pls->shift = pls->shift_before = pls->out_end = AV_NOPTS_VALUE;
  
      pls->is_id3_timestamped = -1;
      pls->id3_mpegts_timestamp = AV_NOPTS_VALUE;
-@@ -1326,6 +1333,7 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
+@@ -709,6 +746,16 @@ static int open_url(AVFormatContext *s, AVIOContext **pb, const char *url,
+     return ret;
+ }
+ 
++/* CellTV: 2026-12-29T00:14:05.250Z in milliseconds. The time zone does not matter, it stays the same. */
++static int64_t time_of_day(const char *s)
++{
++    int y, m, d, h, mi; double sec;
++    if (sscanf(s, "%d-%d-%dT%d:%d:%lf", &y, &m, &d, &h, &mi, &sec) != 6)
++        return 0;
++    y -= m < 3; m += m < 3 ? 9 : -3;                /* years that begin in March */
++    return (((y * 365LL + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + d) * 24 + h) * 60 + mi) * 60000 + (int64_t)(sec * 1000);
++}
++
+ static int parse_playlist(HLSContext *c, const char *url,
+                           struct playlist *pls, AVIOContext *in)
+ {
+@@ -727,6 +774,9 @@ static int parse_playlist(HLSContext *c, const char *url,
+     struct variant_info variant_info;
+     char tmp_str[MAX_URL_SIZE];
+     struct segment *cur_init_section = NULL;
++    int splice = 0, ended = 0;
++    int64_t when = 0;
++    int old_init_sections = 0;
+     int is_http = av_strstart(url, "http", NULL);
+     struct segment **prev_segments = NULL;
+     int prev_n_segments = 0;
+@@ -779,6 +829,7 @@ static int parse_playlist(HLSContext *c, const char *url,
+         prev_n_segments = pls->n_segments;
+         pls->segments = NULL;
+         pls->n_segments = 0;
++        old_init_sections = pls->n_init_sections;
+ 
+         pls->finished = 0;
+         pls->type = PLS_TYPE_UNSPECIFIED;
+@@ -875,8 +926,13 @@ static int parse_playlist(HLSContext *c, const char *url,
+                 cur_init_section->key = NULL;
+             }
+ 
++        } else if (!strcmp(line, "#EXT-X-DISCONTINUITY")) {
++            splice = 1;
++        } else if (av_strstart(line, "#EXT-X-PROGRAM-DATE-TIME:", &ptr)) {
++            when = time_of_day(ptr);
+         } else if (av_strstart(line, "#EXT-X-ENDLIST", &ptr)) {
+-            if (pls)
++            ended = 1;
++            if (pls && !pls->live)      /* CellTV: a channel does not end; read_data gives up by itself */
+                 pls->finished = 1;
+         } else if (av_strstart(line, "#EXTINF:", &ptr)) {
+             is_segment = 1;
+@@ -969,6 +1025,11 @@ static int parse_playlist(HLSContext *c, const char *url,
+                 }
+ 
+                 seg->init_section = cur_init_section;
++                seg->splice = splice;
++                splice = 0;
++                seg->when = when;
++                if (when)
++                    when += duration / 1000;
+             }
+         }
+     }
+@@ -991,8 +1052,22 @@ static int parse_playlist(HLSContext *c, const char *url,
+         free_segment_dynarray(prev_segments, prev_n_segments);
+         av_freep(&prev_segments);
+     }
+-    if (pls)
++    if (pls) {
+         pls->last_load_time = av_gettime_relative();
++        pls->ended = ended;
++        /* CellTV: only segments that are gone used these. Otherwise they pile up for as long as the channel plays.
++         * init_sec_id still tells which one the demuxer has. */
++        if (old_init_sections) {
++            for (int i = 0; i < old_init_sections; i++) {
++                av_freep(&pls->init_sections[i]->key);
++                av_freep(&pls->init_sections[i]->url);
++                av_freep(&pls->init_sections[i]);
++            }
++            pls->n_init_sections -= old_init_sections;
++            memmove(pls->init_sections, pls->init_sections + old_init_sections, pls->n_init_sections * sizeof(*pls->init_sections));
++            pls->cur_init_section = NULL;
++        }
++    }
+ 
+ fail:
+     av_free(new_url);
+@@ -1258,16 +1333,23 @@ static int open_input(HLSContext *c, struct playlist *pls, struct segment *seg,
+         char iv[33], key[33], url[MAX_URL_SIZE];
+         if (strcmp(seg->key, pls->key_url)) {
+             AVIOContext *pb = NULL;
++            pls->key_url[0] = 0;
+             if (open_url(pls->parent, &pb, seg->key, &c->avio_opts, opts, NULL) == 0) {
+                 ret = avio_read(pb, pls->key, sizeof(pls->key));
+                 if (ret != sizeof(pls->key)) {
+                     av_log(pls->parent, AV_LOG_ERROR, "Unable to read key file %s\n",
+                            seg->key);
++                    ret = AVERROR_INVALIDDATA;
+                 }
+                 ff_format_io_close(pls->parent, &pb);
+             } else {
+                 av_log(pls->parent, AV_LOG_ERROR, "Unable to open key file %s\n",
+                        seg->key);
++                ret = AVERROR_INVALIDDATA;
++            }
++            if (ret == AVERROR_INVALIDDATA) {   /* CellTV: without its key the segment is only noise */
++                av_dict_free(&opts);
++                return ret;
+             }
+             av_strlcpy(pls->key_url, seg->key, sizeof(pls->key_url));
+         }
+@@ -1326,6 +1408,7 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
      HLSContext *c = pls->parent->priv_data;
      int64_t sec_size;
      int64_t urlsize;
@@ -172,7 +328,7 @@ index 1b9f7d9..cec3122 100644
      int ret;
  
      if (seg->init_section == pls->cur_init_section)
-@@ -1336,11 +1344,24 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
+@@ -1336,11 +1419,24 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
      if (!seg->init_section)
          return 0;
  
@@ -197,7 +353,7 @@ index 1b9f7d9..cec3122 100644
          return ret;
      }
  
-@@ -1363,9 +1384,12 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
+@@ -1363,9 +1459,12 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
                          pls->init_sec_buf_size);
      ff_format_io_close(pls->parent, &pls->input);
  
@@ -211,19 +367,417 @@ index 1b9f7d9..cec3122 100644
      pls->cur_init_section = seg->init_section;
      pls->init_sec_data_len = ret;
      pls->init_sec_buf_read_offset = 0;
-@@ -2146,13 +2170,34 @@ static AVRational get_timebase(struct playlist *pls)
+@@ -1430,17 +1529,92 @@ static int playlist_needed(struct playlist *pls)
+     return 0;
+ }
+ 
++/* CellTV: the part of an address that stays the same when a server hands out new logins */
++static int same_url(const char *a, const char *b)
++{
++    size_t n = strcspn(a, "?#");
++    return n == strcspn(b, "?#") && !strncmp(a, b, n);
++}
++
++/* CellTV: a server can begin its list anew, with other numbers. Goes on behind the segment that was last:
++ * by the time of day if the list has it, otherwise by the address of that segment or the time that passed. */
++static void find_place(struct playlist *v)
++{
++    int i = -1, n = v->n_segments, guess, found = -1;
++    int64_t passed = av_gettime_relative() - v->last_got;
++    struct segment *a = n ? v->segments[0] : NULL, *b = n ? v->segments[n - 1] : NULL;
++    if (n && v->last_end && a->when && b->when && a->when < v->last_end + 1000 && b->when + b->duration / 1000 > v->last_end - 30000) {
++        for (i = n - 1; i >= 0 && v->segments[i]->when + v->segments[i]->duration / 2000 > v->last_end; i--);
++        v->cur_seq_no = v->last_seq_no = v->start_seq_no + i + 1;
++        return;
++    }
++    /* as much has to be new as time went by since the old list was new; of the same piece, take the one there */
++    for (guess = n - 1; guess >= 0; guess--) {
++        if (passed < v->segments[guess]->duration / 2)
++            break;
++        passed -= v->segments[guess]->duration;
++    }
++    for (i = n - 1; i >= 0; i--)
++        if (v->last_url && same_url(v->segments[i]->url, v->last_url) && (found < 0 || FFABS(i - guess) < FFABS(found - guess)))
++            found = i;
++    if (found < 0) {
++        found = guess;
++        v->splice = v->started;
++        av_log(v->parent, AV_LOG_INFO, "CellTV: the list of the channel began anew, place unknown\n");
++    }
++    v->cur_seq_no = v->last_seq_no = v->start_seq_no + found + 1;
++}
++
++/* CellTV: goes on with the new list that renew has found. */
++static int change_over(HLSContext *c, struct playlist *v)
++{
++    int ret = AVERROR(EINVAL), behind;
++    if (v->next_url && strlen(v->next_url) < sizeof(v->url)) {
++        av_strlcpy(v->url, v->next_url, sizeof(v->url));
++        ret = parse_playlist(c, v->url, v, NULL);
++    }
++    av_freep(&v->next_url);
++    if (ret >= 0 && v->n_segments) {
++        find_place(v);
++        behind = v->start_seq_no + v->n_segments - v->cur_seq_no;
++        if (v->renewals < 4)
++            av_log(v->parent, AV_LOG_INFO, "CellTV: new list, %d of %d pieces are new%s\n", behind, v->n_segments, v->ended ? ", ended" : "");
++    } else if (v->renewals < 4)
++        av_log(v->parent, AV_LOG_INFO, "CellTV: no new list\n");
++    return ret;
++}
++
++/* CellTV: some servers let a list work only for a while. Its channel leads to a new one, and that goes on
++ * where the old one stopped, so what is loaded can play on. */
++static int renew(HLSContext *c, struct playlist *v)
++{
++    /* picture and sound can have lists of their own. The others change over when they need their next segment. */
++    struct playlist *picture = c->variants[0]->playlists[0];
++    char *url[2] = { NULL };
++    int i, ret = c->n_playlists > 2 ? AVERROR(EINVAL) : celltv_net_again(c->n_playlists > 1, &url[0], &url[1]);
++    for (i = 0; i < c->n_playlists && ret >= 0; i++) {
++        struct playlist *o = c->playlists[i];
++        av_free(o->next_url);
++        o->next_url = url[o != picture];
++        url[o != picture] = NULL;
++    }
++    av_free(url[0]);
++    av_free(url[1]);
++    return ret < 0 ? ret : change_over(c, v);
++}
++
+ static int read_data(void *opaque, uint8_t *buf, int buf_size)
+ {
+     struct playlist *v = opaque;
+     HLSContext *c = v->parent->priv_data;
+     int ret;
+     int just_opened = 0;
+-    int reload_count = 0;
++    int reload_count = 0, bad = 0;
++    int64_t since = 0, renewed = 0;
+     struct segment *seg;
+ 
+ restart:
+-    if (!v->needed)
++    if (!v->needed || v->gone)
+         return AVERROR_EOF;
+ 
+     if (!v->input || (c->http_persistent && v->input_read_done)) {
+@@ -1459,14 +1633,49 @@ restart:
+         /* If this is a live stream and the reload interval has elapsed since
+          * the last playlist reload, reload the playlists now. */
+         reload_interval = default_reload_interval(v);
++        if (v->next_url)
++            change_over(c, v);
+ 
+ reload:
+         reload_count++;
+-        if (reload_count > c->max_reload)
++        if (v->live) {
++            /* CellTV: during advertisements it can take a while until something new is in the list, and a
++             * request can fail. Giving up means to begin again some seconds back, so not at once. */
++            int64_t most = FFMAX((v->ended ? 12 : 20) * (int64_t)AV_TIME_BASE, 3 * v->target_duration), now = av_gettime_relative();
++            if (!since)
++                since = now;
++            /* the list is dead: at once if it says so or fails twice, otherwise if nothing came for too long */
++            if (v->cur_seq_no >= v->start_seq_no + v->n_segments && now - renewed > 3 * AV_TIME_BASE &&
++                (v->ended || bad > 1 || now - FFMAX(since, renewed) > (v->renewals ? 3 * AV_TIME_BASE : FFMAX(6 * (int64_t)AV_TIME_BASE, v->target_duration * 3 / 2)))) {
++                if (!v->renewals++)
++                    av_log(v->parent, AV_LOG_INFO, "CellTV: the list of the channel %s, getting a new one\n", v->ended ? "ended" : bad ? "failed" : "stands still");
++                bad = renew(c, v) < 0;
++                renewed = av_gettime_relative();
++                if (ff_check_interrupt(c->interrupt_callback))
++                    return AVERROR_EXIT;
++            }
++            if (now - since > most) {
++                v->gone = 1;                /* the demuxer asks more than once */
++                av_log(v->parent, AV_LOG_INFO, "CellTV: nothing new in the list of the channel\n");
++                return AVERROR_EOF;
++            }
++        } else if (reload_count > c->max_reload)
+             return AVERROR_EOF;
+         if (!v->finished &&
+             av_gettime_relative() - v->last_load_time >= reload_interval) {
+-            if ((ret = parse_playlist(c, v->url, v, NULL)) < 0) {
++            int64_t start = v->start_seq_no;
++            ret = parse_playlist(c, v->url, v, NULL);
++            bad = ret < 0 ? bad + 1 : 0;
++            if (ret < 0 && v->live && ret != AVERROR_EXIT && !ff_check_interrupt(c->interrupt_callback)) {
++                v->last_load_time = av_gettime_relative();      /* ask again after the interval */
++                ret = 0;
++            } else if (ret >= 0 && v->live && v->n_segments &&
++                       (v->cur_seq_no > v->start_seq_no + v->n_segments + 3 ||
++                        (v->cur_seq_no > v->start_seq_no + v->n_segments && reload_count > 3) ||
++                        (v->start_seq_no < start && v->cur_seq_no < v->start_seq_no + v->n_segments) ||
++                        v->start_seq_no > v->cur_seq_no + 20))
++                find_place(v);
++            if (ret < 0) {
+                 if (ret != AVERROR_EXIT)
+                     av_log(v->parent, AV_LOG_WARNING, "Failed to reload playlist %d\n",
+                            v->index);
+@@ -1475,13 +1684,14 @@ reload:
+             /* If we need to reload the playlist again below (if
+              * there's still no more segments), switch to a reload
+              * interval of half the target duration. */
+-            reload_interval = v->target_duration / 2;
++            reload_interval = bad ? AV_TIME_BASE : v->target_duration / 2;
+         }
+         if (v->cur_seq_no < v->start_seq_no) {
+             av_log(v->parent, AV_LOG_WARNING,
+                    "skipping %"PRId64" segments ahead, expired from playlists\n",
+                    v->start_seq_no - v->cur_seq_no);
+             v->cur_seq_no = v->start_seq_no;
++            v->splice = v->started;
+         }
+         if (v->cur_seq_no > v->last_seq_no) {
+             v->last_seq_no = v->cur_seq_no;
+@@ -1497,7 +1707,7 @@ reload:
+         if (v->cur_seq_no >= v->start_seq_no + v->n_segments) {
+             if (v->finished)
+                 return AVERROR_EOF;
+-            while (av_gettime_relative() - v->last_load_time < reload_interval) {
++            while (av_gettime_relative() - v->last_load_time < reload_interval && !(v->live && v->ended && !renewed)) {
+                 if (ff_check_interrupt(c->interrupt_callback))
+                     return AVERROR_EXIT;
+                 av_usleep(100*1000);
+@@ -1509,6 +1719,12 @@ reload:
+         v->input_read_done = 0;
+         seg = current_segment(v);
+ 
++        /* CellTV: this demuxer gets nothing of the next recording, see splice_playlist */
++        if ((seg->splice || seg->key_type != v->last_key) && v->started)
++            v->splice = 1;                  /* also without a mark: often only the programme is encrypted */
++        if (v->splice)
++            return AVERROR_EOF;
++
+         /* load/update Media Initialization Section, if any */
+         ret = update_init_section(v, seg);
+         if (ret)
+@@ -1528,10 +1744,21 @@ reload:
+             av_log(v->parent, AV_LOG_WARNING, "Failed to open segment %"PRId64" of playlist %d\n",
+                    v->cur_seq_no,
+                    v->index);
++            if (v->live && v->cur_seq_no == v->start_seq_no + v->n_segments - 1 && reload_count < 4) {
++                av_usleep(300 * 1000);      /* CellTV: the newest one, perhaps not there yet */
++                goto reload;
++            }
+             v->cur_seq_no += 1;
++            v->splice = v->started && v->live;
+             goto reload;
+         }
+         just_opened = 1;
++        v->started = 1;
++        av_free(v->last_url);
++        v->last_url = av_strdup(seg->url);
++        v->last_got = v->last_load_time;
++        v->last_key = seg->key_type;
++        v->last_end = seg->when ? seg->when + seg->duration / 1000 : 0;
+     }
+ 
+     if (c->http_multiple == -1) {
+@@ -1584,6 +1811,7 @@ reload:
+         ff_format_io_close(v->parent, &v->input);
+     }
+     v->cur_seq_no++;
++    reload_count = bad = since = renewed = 0;
+ 
+     c->cur_seq_no = v->cur_seq_no;
+ 
+@@ -1778,9 +2006,9 @@ static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
+         return err;
+ 
+     if (pls->is_id3_timestamped) /* custom timestamps via id3 */
+-        avpriv_set_pts_info(st, 33, 1, MPEG_TIME_BASE);
++        avpriv_set_pts_info(st, 64, 1, MPEG_TIME_BASE);
+     else
+-        avpriv_set_pts_info(st, ist->pts_wrap_bits, ist->time_base.num, ist->time_base.den);
++        avpriv_set_pts_info(st, 64, ist->time_base.num, ist->time_base.den);
+ 
+     // copy disposition
+     st->disposition = ist->disposition;
+@@ -1801,6 +2029,19 @@ static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
+     return 0;
+ }
+ 
++/* CellTV: the main stream that the next stream of a new demuxer continues: the first picture goes on as the
++ * first picture and so on, whatever numbers they have */
++static AVStream *stream_before(struct playlist *pls, AVStream *ist)
++{
++    int i, k = 0;
++    for (i = 0; i < pls->n_main_streams; i++)
++        k += pls->main_streams[i]->codecpar->codec_type == ist->codecpar->codec_type;
++    for (i = 0; i < pls->n_own; i++)
++        if (pls->own[i]->codecpar->codec_type == ist->codecpar->codec_type && !k--)
++            return pls->own[i];
++    return NULL;
++}
++
+ /* add new subdemuxer streams to our context, if any */
+ static int update_streams_from_subdemuxer(AVFormatContext *s, struct playlist *pls)
+ {
+@@ -1808,13 +2049,24 @@ static int update_streams_from_subdemuxer(AVFormatContext *s, struct playlist *p
+ 
+     while (pls->n_main_streams < pls->ctx->nb_streams) {
+         int ist_idx = pls->n_main_streams;
+-        AVStream *st = avformat_new_stream(s, NULL);
+         AVStream *ist = pls->ctx->streams[ist_idx];
+-
++        AVStream *st = pls->spliced ? stream_before(pls, ist) : NULL;
++
++        if (st) {
++            AVRational tb = st->time_base;
++            dynarray_add(&pls->main_streams, &pls->n_main_streams, st);
++            err = set_stream_info_from_input_stream(st, pls, ist);
++            if (err < 0)
++                return err;
++            avpriv_set_pts_info(st, 64, tb.num, tb.den);
++            continue;
++        }
++        st = avformat_new_stream(s, NULL);
+         if (!st)
+             return AVERROR(ENOMEM);
+ 
+         st->id = pls->index;
++        dynarray_add(&pls->own, &pls->n_own, st);
+         dynarray_add(&pls->main_streams, &pls->n_main_streams, st);
+ 
+         add_stream_to_programs(s, pls, st);
+@@ -1974,6 +2226,9 @@ static int hls_read_header(AVFormatContext *s)
+         pls->index  = i;
+         pls->needed = 1;
+         pls->parent = s;
++        pls->live   = !pls->finished || celltv_net_live();
++        if (pls->live)
++            pls->finished = 0;
+ 
+         /*
+          * If this is a live stream and this playlist looks like it is one segment
+@@ -2073,6 +2328,72 @@ fail:
+     return ret;
+ }
+ 
++/* CellTV: puts a new demuxer in place of the one that has read all of the recording before. */
++static int splice_playlist(AVFormatContext *s, struct playlist *pls)
++{
++    int ret = AVERROR_EOF, tries;
++    uint8_t *b;
++
++    for (tries = 0; tries < 8 && ret < 0; tries++) {
++        ff_const59 AVInputFormat *in_fmt = NULL;
++
++        if (ff_check_interrupt(&s->interrupt_callback))
++            return AVERROR_EXIT;
++        av_freep(&pls->pb.buffer);
++        if (pls->ctx) {
++            pls->ctx->pb = NULL;
++            avformat_close_input(&pls->ctx);
++        }
++        pls->n_main_streams = 0;
++        av_freep(&pls->main_streams);
++        pls->splice = pls->started = 0;
++        pls->spliced = 1;
++        pls->shift = pls->shift_before = AV_NOPTS_VALUE;
++
++        /* the demuxer needs the beginning of the file again, even if that has not changed */
++        pls->cur_init_section = NULL;
++        av_freep(&pls->init_sec_id);
++        pls->init_sec_data_len = pls->init_sec_buf_read_offset = 0;
++        pls->is_id3_timestamped = -1;
++        pls->id3_mpegts_timestamp = AV_NOPTS_VALUE;
++        pls->id3_offset = pls->id3_found = pls->id3_changed = 0;
++        av_dict_free(&pls->id3_initial);
++        ff_id3v2_free_extra_meta(&pls->id3_deferred_extra);
++
++        b = av_malloc(INITIAL_BUFFER_SIZE);
++        if (!b)
++            return AVERROR(ENOMEM);
++        ffio_init_context(&pls->pb, b, INITIAL_BUFFER_SIZE, 0, pls, read_data, NULL, NULL);
++        ret = av_probe_input_buffer(&pls->pb, &in_fmt, "", NULL, 0, 0);
++        if (ret >= 0) {
++            if (!(pls->ctx = avformat_alloc_context()))
++                return AVERROR(ENOMEM);
++            pls->ctx->probesize = s->probesize > 0 ? s->probesize : 1024 * 4;
++            pls->ctx->max_analyze_duration = s->max_analyze_duration > 0 ? s->max_analyze_duration : 4 * AV_TIME_BASE;
++            pls->ctx->interrupt_callback = s->interrupt_callback;
++            pls->ctx->pb      = &pls->pb;
++            pls->ctx->io_open = nested_io_open;
++            pls->ctx->flags  |= s->flags & ~AVFMT_FLAG_CUSTOM_IO;
++            if ((ret = ff_copy_whiteblacklists(pls->ctx, s)) < 0)
++                return ret;
++            ret = avformat_open_input(&pls->ctx, "", in_fmt, NULL);
++        }
++        if (ret >= 0 && pls->is_id3_timestamped > 0)
++            ret = avformat_find_stream_info(pls->ctx, NULL);
++        /* a piece that cannot be read, or the list ended: only the first is worth going on */
++        if (ret < 0 && !pls->splice && !pls->started)
++            break;
++        if (ret < 0)
++            pls->splice = 1;
++    }
++    av_log(s, AV_LOG_INFO, "CellTV: another recording begins%s\n", ret < 0 ? ", but it cannot be read" : "");
++    if (ret < 0)
++        return ret;
++    pls->has_noheader_flag = !!(pls->ctx->ctx_flags & AVFMTCTX_NOHEADER);
++    update_noheader_flag(s);
++    return update_streams_from_subdemuxer(s, pls);
++}
++
+ static int recheck_discard_flags(AVFormatContext *s, int first)
+ {
+     HLSContext *c = s->priv_data;
+@@ -2146,13 +2467,76 @@ static AVRational get_timebase(struct playlist *pls)
      return pls->ctx->streams[pls->pkt->stream_index]->time_base;
  }
  
 -static int compare_ts_with_wrapdetect(int64_t ts_a, struct playlist *pls_a,
 -                                      int64_t ts_b, struct playlist *pls_b)
 +#define MIX_JUMP (10LL * AV_TIME_BASE)
-+static void follow_time(HLSContext *c, struct playlist *pls)
++/* CellTV: moves the times of a packet so that they go on from the recording before. */
++static void shift_times(HLSContext *c, struct playlist *pls)
  {
 -    int64_t scaled_ts_a = av_rescale_q(ts_a, get_timebase(pls_a), MPEG_TIME_BASE_Q);
 -    int64_t scaled_ts_b = av_rescale_q(ts_b, get_timebase(pls_b), MPEG_TIME_BASE_Q);
--
++    AVPacket *p = pls->pkt;
++    AVRational tb = get_timebase(pls);
++    int64_t t, by, out;
++    int i;
+ 
 -    return av_compare_mod(scaled_ts_a, scaled_ts_b, 1LL << 33);
++    if (p->dts == AV_NOPTS_VALUE)
++        return;
++    t = av_rescale_q(p->dts, tb, AV_TIME_BASE_Q);
++    by = pls->shift == AV_NOPTS_VALUE ? 0 : pls->shift;
++    if (pls->out_end != AV_NOPTS_VALUE && pls->seek_timestamp == AV_NOPTS_VALUE || pls->spliced && pls->shift == AV_NOPTS_VALUE) {
++        int fresh = pls->spliced && pls->shift == AV_NOPTS_VALUE;
++        int jump = !fresh && pls->live && FFABS(t + by - pls->out_end) > MIX_JUMP;
++        if (jump && pls->shift_before != AV_NOPTS_VALUE && FFABS(t + pls->shift_before - pls->out_end) < MIX_JUMP) {
++            by = pls->shift_before;             /* a straggler from before the jump */
++        } else if ((fresh || jump) && pls->out_end != AV_NOPTS_VALUE) {
++            pls->shift_before = fresh ? AV_NOPTS_VALUE : by;
++            by = pls->out_end - t;
++            /* picture and sound in lists of their own have the same clock: keep them together */
++            for (i = 0; i < c->n_playlists; i++) {
++                struct playlist *o = c->playlists[i];
++                if (o != pls && o->needed && o->shift != AV_NOPTS_VALUE && FFABS(o->shift - by) < AV_TIME_BASE)
++                    by = o->shift;
++            }
++            pls->shift = by;
++            pls->spliced = 1;
++        } else if (fresh)
++            pls->shift = by = 0;
++    }
++    if (by) {
++        int64_t d = av_rescale_q(by, AV_TIME_BASE_Q, tb);
++        p->dts += d;
++        if (p->pts != AV_NOPTS_VALUE)
++            p->pts += d;
++    }
++    out = t + by + av_rescale_q(p->duration, tb, AV_TIME_BASE_Q);
++    if (pls->out_end == AV_NOPTS_VALUE || out > pls->out_end || FFABS(out - pls->out_end) > MIX_JUMP)
++        pls->out_end = out;
++}
++
++static void follow_time(HLSContext *c, struct playlist *pls)
++{
 +    int64_t t; int i, first = pls->mix_last == AV_NOPTS_VALUE;
 +    if (pls->pkt->dts == AV_NOPTS_VALUE)
 +        return;
@@ -252,7 +806,33 @@ index 1b9f7d9..cec3122 100644
  }
  
  static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
-@@ -2212,6 +2257,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2171,7 +2555,16 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+             while (1) {
+                 int64_t ts_diff;
+                 AVRational tb;
+-                ret = av_read_frame(pls->ctx, pls->pkt);
++                ret = pls->ctx ? av_read_frame(pls->ctx, pls->pkt) : AVERROR_EOF;
++                if (ret < 0 && pls->splice) {
++                    ret = splice_playlist(s, pls);
++                    if (ret >= 0)
++                        continue;
++                    if (ret == AVERROR_EXIT || ret == AVERROR(ENOMEM))
++                        return ret;
++                    ret = AVERROR_EOF;
++                    break;
++                }
+                 if (ret < 0) {
+                     if (!avio_feof(&pls->pb) && ret != AVERROR_EOF)
+                         return ret;
+@@ -2182,6 +2575,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                         /* audio elementary streams are id3 timestamped */
+                         fill_timing_for_id3_timestamped_stream(pls);
+                     }
++                    shift_times(c, pls);
+ 
+                     if (c->first_timestamp == AV_NOPTS_VALUE &&
+                         pls->pkt->dts       != AV_NOPTS_VALUE)
+@@ -2212,6 +2606,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                  }
                  av_packet_unref(pls->pkt);
              }
@@ -261,7 +841,7 @@ index 1b9f7d9..cec3122 100644
          }
          /* Check if this stream has the packet with the lowest dts */
          if (pls->pkt->data) {
-@@ -2224,7 +2271,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2224,7 +2620,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                  int64_t mindts  = minpls->pkt->dts;
  
                  if (dts == AV_NOPTS_VALUE ||
@@ -270,7 +850,46 @@ index 1b9f7d9..cec3122 100644
                      minplaylist = i;
              }
          }
-@@ -2356,6 +2403,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -2269,21 +2665,29 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+         ist = pls->ctx->streams[pls->pkt->stream_index];
+         st = pls->main_streams[pls->pkt->stream_index];
+ 
+-        av_packet_move_ref(pkt, pls->pkt);
+-        pkt->stream_index = st->index;
++        {
++            AVRational tb = get_timebase(pls);
++            av_packet_move_ref(pkt, pls->pkt);
++            pkt->stream_index = st->index;
++            if (av_cmp_q(tb, st->time_base))
++                av_packet_rescale_ts(pkt, tb, st->time_base);
++        }
+ 
+         if (pkt->dts != AV_NOPTS_VALUE)
+             c->cur_timestamp = av_rescale_q(pkt->dts,
+-                                            ist->time_base,
++                                            st->time_base,
+                                             AV_TIME_BASE_Q);
+ 
+         /* There may be more situations where this would be useful, but this at least
+          * handles newly probed codecs properly (i.e. request_probe by mpegts). */
+         if (ist->codecpar->codec_id != st->codecpar->codec_id) {
++            AVRational tb = st->time_base;
+             ret = set_stream_info_from_input_stream(st, pls, ist);
+             if (ret < 0) {
+                 return ret;
+             }
++            if (pls->spliced)
++                avpriv_set_pts_info(st, 64, tb.num, tb.den);
+         }
+ 
+         return 0;
+@@ -2352,10 +2756,12 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+         /* Reset the pos, to let the mpegts demuxer know we've seeked. */
+         pls->pb.pos = 0;
+         /* Flush the packet queue of the subdemuxer. */
+-        ff_read_frame_flush(pls->ctx);
++        if (pls->ctx)
++            ff_read_frame_flush(pls->ctx);
  
          pls->seek_timestamp = seek_timestamp;
          pls->seek_flags = flags;
@@ -278,6 +897,23 @@ index 1b9f7d9..cec3122 100644
  
          if (pls != seek_pls) {
              /* set closest segment seq_no for playlists not handled above */
+@@ -2366,6 +2772,16 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+             pls->seek_stream_index = -1;
+             pls->seek_flags |= AVSEEK_FLAG_ANY;
+         }
++
++        /* CellTV: in a list of several recordings the times say nothing about the place, the lengths do */
++        for (j = 0; j < pls->n_segments && !pls->segments[j]->splice; j++);
++        if (j < pls->n_segments) {
++            int64_t at = first_timestamp;
++            for (j = 0; j < pls->n_segments && j < pls->cur_seq_no - pls->start_seq_no; j++)
++                at += pls->segments[j]->duration;
++            pls->out_end = at;
++            pls->splice = 1;
++        }
+     }
+ 
+     c->cur_timestamp = seek_timestamp;
 diff --git a/libavformat/mov.c b/libavformat/mov.c
 index 6ec6ebf..173f630 100644
 --- a/libavformat/mov.c

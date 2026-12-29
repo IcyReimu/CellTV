@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.6.0"
+#define APP_VERSION "0.7.0"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -242,6 +242,8 @@ int   frames_alloc(Frame *f, int n);          /* platform: allocate the picture 
 #define FRAME_H 1088
 #define NFRAMES 6
 
+void  player_volume(float gain);              /* 1: as it is. Louder parts than possible are held back */
+
 /* ---- ui.c ---- */
 #define UI_W 1280
 #define UI_H 720
@@ -295,7 +297,12 @@ extern uint32_t ui_pal[NPAL];
 
 /* ---- app.c ---- */
 enum { K_UP=1, K_DOWN=2, K_LEFT=4, K_RIGHT=8, K_OK=16, K_BACK=32, K_SQUARE=64, K_TRI=128,
-       K_L1=256, K_R1=512, K_START=1024, K_SELECT=2048, K_L2=4096, K_R2=8192 };
+       K_L1=256, K_R1=512, K_START=1024, K_SELECT=2048, K_L2=4096, K_R2=8192,
+       /* only on remote controls */
+       K_PLAY=1<<14, K_PAUSE=1<<15, K_STOP=1<<16, K_REW=1<<17, K_FWD=1<<18, K_PREV=1<<19, K_NEXT=1<<20, K_SUBS=1<<21, K_AUDIO=1<<22,
+       K_INFO=1<<23, K_MENU=1<<24, K_HOME=1<<25, K_CH_UP=1<<26, K_CH_DOWN=1<<27 };
+#define K_REPEAT (K_UP | K_DOWN | K_LEFT | K_RIGHT | K_L1 | K_R1 | K_REW | K_FWD)       /* go on while they are held */
+unsigned remote_key(unsigned code);          /* of a button of the PS3's BD remote control */
 void  app_init(void);
 void  app_input(unsigned pressed);           /* newly pressed or auto-repeated keys */
 /* Draws into the UI canvas if anything changed. Returns 1 if redrawn. */

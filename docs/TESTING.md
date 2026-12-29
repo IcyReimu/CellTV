@@ -27,6 +27,7 @@ built for big-endian powerpc64 Linux.
 
     test/make-media.sh
     python3 test/provider.py
+    python3 test/ads.py         # channels with advertisements in between, on port 8097
 
 Then log in at `http://127.0.0.1:8099` as `viewer` with the password `p@ss w&rd`. The top of the script
 lists its options, such as a small tidy list for screenshots or 75,000 films and series. Some of its
@@ -44,6 +45,7 @@ forwarding addresses, with separate sound, as DASH, or not for this country.
 | `1 2 3 4` | L1, R1, L2, R2 |
 | `e` | Select |
 | `wait:2.5` | Waits this many seconds |
+| `remote:32` | A button of the BD remote control, by its code in `src/remote.c` |
 | `text:abc` | What the on-screen keyboard will return; in the simulator, `done` then closes it |
 | `shot:a.png` | Saves the screen |
 | `film:a:20:x` | PC build only: presses a button (here Cross) and saves the next 20 pictures of 1/60 s, `a00.png` and so on |
