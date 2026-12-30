@@ -33,6 +33,11 @@ int64_t plat_local_time(int *h12, int *mdy)
 int plat_random(unsigned char *b, size_t n) { FILE *f = fopen("/dev/urandom", "rb"); int r = fread(b, 1, n, f) != n; fclose(f); return r; }
 void plat_log(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); }
 void plat_memory(int *u, int *h) { struct mallinfo2 m = mallinfo2(); *u = (int)(m.uordblks >> 10); *h = (int)(m.arena >> 10); }
+void plat_about(int what, char *o, size_t n)
+{
+    static const char *const v[NABOUT] = { "Wi-Fi, signal 82%", "192.168.1.23", "192.168.1.1", "192.168.1.1", "CPU 62 °C, RSX 58 °C", "4.91", "1280 x 720, 16:9", "118.4 GB", "71 of 213 MB" };
+    snprintf(o, n, "%s", what == ABOUT_HEAT && getenv("NOHEAT") ? "" : v[what]);
+}
 const char *plat_data_dir = "/tmp/celltv-data/";
 const char *plat_usb_path(int i) { return i ? NULL : "usb"; }
 int audio_out_latency_us = 20000;
@@ -75,7 +80,14 @@ static void shot(const char *n)
     int x, y, y0 = 0, y1 = UI_H, dy = 0, o = app_overlay(&y0, &dy);
     memset(out, 0, sizeof out);
     if (cur && o != 2) { Place p; int half = cur->interlaced && cur->h > 400; app_place(cur, UI_W, UI_H, app_shape(), &p); for (y = 0; y < p.h; y++) for (x = 0; x < p.w; x++) out[(y + p.y) * UI_W + x + p.x] = cur->pix[((y * p.fh / p.h + p.fy) << half) * (cur->stride / 4) + x * p.fw / p.w + p.fx]; }
-    if (o == 2) memcpy(out, canvas, sizeof out); else if (o == 1) {
+    if (o == 2) {
+        Rect r; Place p; memcpy(out, canvas, sizeof out);
+        if (cur && app_mini(&r)) {
+            int half = cur->interlaced && cur->h > 400; app_place(cur, r.w, r.h, app_shape(), &p);
+            for (y = 0; y < r.h; y++) for (x = 0; x < r.w; x++) { int px = x - p.x, py = y - p.y;
+                if (r.x + x < UI_W && r.y + y < UI_H) out[(r.y + y) * UI_W + r.x + x] = px < 0 || py < 0 || px >= p.w || py >= p.h ? 0 : cur->pix[((p.fy + py * p.fh / p.h) << half) * (cur->stride / 4) + p.fx + px * p.fw / p.w]; }
+        }
+    } else if (o == 1) {
         float solid = app_bar_solid(); uint32_t *d = out + (y0 + dy) * UI_W, *s = canvas + y0 * UI_W; int i, n = (y1 - y0 - dy) * UI_W, k;
         for (i = 0; i < n; i++) {               /* see bar.fcg */
             float a = 0, r = 0; uint32_t v = 0;

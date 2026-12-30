@@ -25,7 +25,7 @@
 static struct {
     Thread *t; volatile int done, abort, percent;
     int state, install;
-    char version[24], notes[200], msg[256];
+    char version[24], notes[200], msg[ERR_SIZE];
     long size; unsigned char sha[32];
 } U;
 
@@ -47,7 +47,7 @@ static int hexbytes(const char *s, unsigned char *o, int n)
 
 static void check(void)
 {
-    char buf[2048], err[200], *l, *save = NULL; int n = 0, r = 0, sum = 0, status;
+    char buf[2048], err[ERR_SIZE], *l, *save = NULL; int n = 0, r = 0, sum = 0, status;
     Http *h;
     U.version[0] = U.notes[0] = 0; U.size = 0;
     h = http_open(BASE "/latest/download/update.txt", NULL, 0, 0, HTTP_STRICT, &U.abort, &status, err, sizeof err);
@@ -89,7 +89,7 @@ static int file_ok(const char *path)
 
 static void install(void)
 {
-    char url[256], err[200], now[300], new_[300], old[300]; unsigned char *b = malloc(65536);
+    char url[256], err[ERR_SIZE], now[300], new_[300], old[300]; unsigned char *b = malloc(65536);
     long total = 0; int r = -1, bad; Http *h; FILE *f;
     snprintf(now, sizeof now, "%sEBOOT.BIN", plat_data_dir);
     snprintf(new_, sizeof new_, "%sEBOOT.NEW", plat_data_dir);

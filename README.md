@@ -24,6 +24,7 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 - What is on now and next, and a guide for each channel
 - Search for channels, movies and series
 - Subtitles for movies and series
+- A mini player that keeps the channel on while you use the menus
 - Recently viewed channels, movies and series
 - Several saved playlists and providers to switch between, each with its own favourites
 - Categories, resuming films, and very large channel lists
@@ -31,6 +32,7 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 - Works with the PS3 controller and the BD remote control
 - Dark and light modes with eight accent colours
 - Channel icons, and updates from within the app
+- An information page with your network, subscription and console temperature
 
 ![The settings screen, split down the middle: dark with blue, light with orange](docs/images/themes.png)
 
@@ -79,14 +81,14 @@ Your logins are stored unencrypted on the console, in `/dev_hdd0/game/CLTV00001/
 | Button | Lists | Watching |
 |---|---|---|
 | Cross | Open, play | Pause a film; show or hide the bar on live TV; retry after an error |
-| Circle | Back | Stop |
+| Circle | Back | Back, with live TV going on in the mini player |
 | Square | Favourite | Favourite |
 | Triangle | Search; remove from Recently viewed | Hide or show the bar |
 | Up / Down | Move | Change channel; volume in a film |
 | Left / Right | Switch column | Volume; back 10 s, forward 30 s in a film |
 | L1 / R1 | Page | Change channel; 5 minutes in a film |
-| L2 | | Next aspect ratio |
-| R2 | Clear all of Recently viewed | Picture size, sound delay, transparency and subtitles |
+| L2 | Mini player back to full screen | Next aspect ratio |
+| R2 | Close the mini player, or clear all of Recently viewed | Picture size, sound delay, transparency and subtitles |
 | Start | Guide | Guide; pause a film |
 | Select | Settings | Technical details |
 

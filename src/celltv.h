@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.7.1"
+#define APP_VERSION "0.8.0"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -27,12 +27,20 @@ int     plat_random(unsigned char *buf, size_t n);
 /* The console's local time, in seconds since 1970, or 0. h12, mdy: how the user wants to see time and date. */
 int64_t plat_local_time(int *h12, int *mdy);
 void    plat_memory(int *used_kb, int *heap_kb);
+/* What there is to know about the console, as text; "" if it cannot be found out */
+enum { ABOUT_LINK, ABOUT_IP, ABOUT_ROUTER, ABOUT_DNS, ABOUT_HEAT, ABOUT_SYSTEM, ABOUT_SCREEN, ABOUT_SPACE, ABOUT_MEMORY, NABOUT };
+void    plat_about(int what, char *o, size_t n);
 void    plat_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 extern const char *plat_data_dir;            /* ends with '/' */
 const char *plat_usb_path(int i);            /* NULL when out of candidates */
 #define LOG plat_log
+/* Texts for the user about something that went wrong: one or two sentences, and after them, each on a line of its
+ * own, what is behind it for those who want to know more. */
+#define ERR_SIZE 640
+void    err_more(char *err, size_t esz, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 
 /* ---- net.c ---- */
+#define URL_SIZE 8192                        /* room for an address: some hold a pass of several thousand letters */
 typedef struct Http Http;
 extern int net_insecure;                     /* 1 = do not verify HTTPS certificates */
 int   net_init(void);
@@ -113,6 +121,8 @@ enum { SRC_NONE, SRC_XTREAM, SRC_M3U };
 typedef struct { int type, id; char url[1024], user[256], pass[256], name[96]; } Source;      /* id: from 1, stays the same */
 
 const char *item_id(const Item *it);         /* Xtream: number of the stream. Playlists: "" */
+int   item_same(const Item *a, const Item *b);
+void  item_keep(Item *to, const Item *it);   /* a copy that stays when the list is gone; frees the one in it before */
 void  item_address(const Source *s, int kind, const Item *it, char *out, size_t osz);
 #define ICON_URL 512                         /* longer addresses of icons are left out */
 
@@ -121,6 +131,7 @@ int   load_m3u(Catalog *c, const Source *s, int icons, volatile int *abort_flag,
 /* A playlist link of the form http://server/get.php?username=..&password=.. holds a complete
  * Xtream login. Returns 1 and fills x if s is one. */
 int   m3u_to_xtream(const Source *s, Source *x);
+/* info: when the subscription ends, in seconds since 1970, a space, and how many devices may watch at once; 0: unknown */
 int   xtream_login(const Source *s, char *info, size_t isz, volatile int *abort_flag, char *err, size_t esz);
 int   xtream_load(Catalog *c, const Source *s, int kind, int icons, volatile int *abort_flag, volatile int *progress, char *err, size_t esz);
 int   xtream_episodes(Catalog *c, const Source *s, const char *series_id, volatile int *abort_flag, char *err, size_t esz);
@@ -131,7 +142,7 @@ int   xtream_guide(Guide *g, const Source *s, const char *stream_id, int most, i
 
 /* ---- update.c ---- */
 enum { UP_NONE, UP_CHECKING, UP_CURRENT, UP_AVAILABLE, UP_LOADING, UP_DONE, UP_FAILED };
-typedef struct { int state, percent; char version[24], notes[200], msg[256]; } UpdateInfo;
+typedef struct { int state, percent; char version[24], notes[200], msg[ERR_SIZE]; } UpdateInfo;
 void  update_check(void);                    /* both run in the background */
 void  update_install(void);
 void  update_info(UpdateInfo *i);
@@ -159,7 +170,7 @@ typedef struct {
 int   icons_poll(int on);
 /* The addresses (or NULL) of the rows on the screen, and after the first nvis those that come next. */
 void  icons_view(const char *const *url, int n, int nvis, IconView *out);
-void  icons_pause(int on);                   /* no downloads while something plays */
+void  icons_pause(int how);                  /* 1: no downloads, while something plays. 2: only one at a time, beside the mini player */
 void  icons_refresh(void);                   /* download all again; the old ones stay until then */
 void  icons_stop(void);                      /* at the end of the program: waits, but not for long */
 
@@ -176,9 +187,9 @@ typedef struct {
 } Frame;
 enum { PL_IDLE, PL_OPENING, PL_BUFFERING, PL_PLAYING, PL_ENDED, PL_ERROR };
 typedef struct {
-    int state; char msg[256]; int64_t pos, dur; int paused, seekable;
+    int state, refused, passing; char msg[ERR_SIZE]; int64_t pos, dur; int paused, seekable;
     char video[96], audio[96]; int dropped, shown, vq, aq; float fps;
-} PlayerInfo;
+} PlayerInfo;                  /* refused: the server said no; 2 = because the pass in the address has run out. passing: another try may well help */
 typedef struct { char lang[16], title[64]; int forced; } SubTrack;
 #define SUBS_MAX 32                /* languages of one file */
 int   player_init(void);
@@ -325,10 +336,13 @@ float app_shape(void);                       /* the same, unless the user knows 
 #define TOAST_W 640
 #define TOAST_H 96
 float app_bar_solid(void);                   /* 1: nothing shines through the background of the bar */
+int   app_bar_blend(void);                   /* the bar has to be drawn by what can blend, also if it is solid at the moment */
 int   app_toast(void);
 /* The subtitles: boxes on the canvas that go on top of the picture, each moved down by *down. Returns how many. */
 typedef struct { int x, y, w, h; } Rect;        /* x: a multiple of 16 */
 int   app_subs(const Rect **box, int *down);
+/* The mini player: where the picture goes on top of the whole canvas, in its pixels. Returns 0 if there is none. */
+int   app_mini(Rect *r);
 /* Where a picture goes in an area of sw x sh that has this shape, and which part of it can be seen. */
 typedef struct { int x, y, w, h, fx, fy, fw, fh; } Place;       /* on the screen, and in the picture */
 void  app_place(const Frame *f, int sw, int sh, float shape, Place *p);

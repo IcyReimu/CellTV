@@ -126,7 +126,7 @@ index 0000000..5469236
 +P(celltvhttp, "http");
 +P(celltvhttps, "https");
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index 1b9f7d9..12560f5 100644
+index 1b9f7d9..b1caeed 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
 @@ -73,10 +73,17 @@ struct segment {
@@ -641,7 +641,36 @@ index 1b9f7d9..12560f5 100644
          dynarray_add(&pls->main_streams, &pls->n_main_streams, st);
  
          add_stream_to_programs(s, pls, st);
-@@ -1974,6 +2226,9 @@ static int hls_read_header(AVFormatContext *s)
+@@ -1907,6 +2159,28 @@ static int hls_read_header(AVFormatContext *s)
+         }
+     }
+ 
++    /* CellTV: picture and sound can have lists of their own, and at any moment one of them can fail or be empty.
++     * Without this, the channel would go on with only the other one. */
++    if (celltv_net_live() && c->n_playlists > 1) {
++        for (i = 0; i < c->n_playlists; i++) {
++            struct playlist *pls = c->playlists[i];
++            int tries;
++            for (tries = 0; tries < 5 && !pls->n_segments; tries++) {
++                av_log(s, AV_LOG_INFO, "CellTV: list %d of %d %s, asking again\n", i + 1, c->n_playlists, pls->broken ? "failed" : "is empty");
++                av_usleep(300000);
++                if (ff_check_interrupt(c->interrupt_callback)) {
++                    ret = AVERROR_EXIT;
++                    goto fail;
++                }
++                pls->broken = parse_playlist(c, pls->url, pls, NULL) < 0;
++            }
++            if (!pls->n_segments) {
++                ret = AVERROR_INVALIDDATA;
++                goto fail;
++            }
++        }
++    }
++
+     for (i = 0; i < c->n_variants; i++) {
+         if (c->variants[i]->playlists[0]->n_segments == 0) {
+             av_log(s, AV_LOG_WARNING, "Empty segment [%s]\n", c->variants[i]->playlists[0]->url);
+@@ -1974,6 +2248,9 @@ static int hls_read_header(AVFormatContext *s)
          pls->index  = i;
          pls->needed = 1;
          pls->parent = s;
@@ -651,7 +680,7 @@ index 1b9f7d9..12560f5 100644
  
          /*
           * If this is a live stream and this playlist looks like it is one segment
-@@ -2073,6 +2328,72 @@ fail:
+@@ -2073,6 +2350,72 @@ fail:
      return ret;
  }
  
@@ -724,7 +753,7 @@ index 1b9f7d9..12560f5 100644
  static int recheck_discard_flags(AVFormatContext *s, int first)
  {
      HLSContext *c = s->priv_data;
-@@ -2146,13 +2467,76 @@ static AVRational get_timebase(struct playlist *pls)
+@@ -2146,13 +2489,76 @@ static AVRational get_timebase(struct playlist *pls)
      return pls->ctx->streams[pls->pkt->stream_index]->time_base;
  }
  
@@ -740,8 +769,7 @@ index 1b9f7d9..12560f5 100644
 +    AVRational tb = get_timebase(pls);
 +    int64_t t, by, out;
 +    int i;
- 
--    return av_compare_mod(scaled_ts_a, scaled_ts_b, 1LL << 33);
++
 +    if (p->dts == AV_NOPTS_VALUE)
 +        return;
 +    t = av_rescale_q(p->dts, tb, AV_TIME_BASE_Q);
@@ -775,7 +803,8 @@ index 1b9f7d9..12560f5 100644
 +    if (pls->out_end == AV_NOPTS_VALUE || out > pls->out_end || FFABS(out - pls->out_end) > MIX_JUMP)
 +        pls->out_end = out;
 +}
-+
+ 
+-    return av_compare_mod(scaled_ts_a, scaled_ts_b, 1LL << 33);
 +static void follow_time(HLSContext *c, struct playlist *pls)
 +{
 +    int64_t t; int i, first = pls->mix_last == AV_NOPTS_VALUE;
@@ -806,7 +835,7 @@ index 1b9f7d9..12560f5 100644
  }
  
  static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
-@@ -2171,7 +2555,16 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2171,7 +2577,16 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
              while (1) {
                  int64_t ts_diff;
                  AVRational tb;
@@ -824,7 +853,7 @@ index 1b9f7d9..12560f5 100644
                  if (ret < 0) {
                      if (!avio_feof(&pls->pb) && ret != AVERROR_EOF)
                          return ret;
-@@ -2182,6 +2575,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2182,6 +2597,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                          /* audio elementary streams are id3 timestamped */
                          fill_timing_for_id3_timestamped_stream(pls);
                      }
@@ -832,7 +861,7 @@ index 1b9f7d9..12560f5 100644
  
                      if (c->first_timestamp == AV_NOPTS_VALUE &&
                          pls->pkt->dts       != AV_NOPTS_VALUE)
-@@ -2212,6 +2606,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2212,6 +2628,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                  }
                  av_packet_unref(pls->pkt);
              }
@@ -841,7 +870,7 @@ index 1b9f7d9..12560f5 100644
          }
          /* Check if this stream has the packet with the lowest dts */
          if (pls->pkt->data) {
-@@ -2224,7 +2620,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2224,7 +2642,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                  int64_t mindts  = minpls->pkt->dts;
  
                  if (dts == AV_NOPTS_VALUE ||
@@ -850,7 +879,7 @@ index 1b9f7d9..12560f5 100644
                      minplaylist = i;
              }
          }
-@@ -2269,21 +2665,29 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2269,21 +2687,29 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
          ist = pls->ctx->streams[pls->pkt->stream_index];
          st = pls->main_streams[pls->pkt->stream_index];
  
@@ -883,7 +912,7 @@ index 1b9f7d9..12560f5 100644
          }
  
          return 0;
-@@ -2352,10 +2756,12 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -2352,10 +2778,12 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
          /* Reset the pos, to let the mpegts demuxer know we've seeked. */
          pls->pb.pos = 0;
          /* Flush the packet queue of the subdemuxer. */
@@ -897,7 +926,7 @@ index 1b9f7d9..12560f5 100644
  
          if (pls != seek_pls) {
              /* set closest segment seq_no for playlists not handled above */
-@@ -2366,6 +2772,16 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -2366,6 +2794,16 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
              pls->seek_stream_index = -1;
              pls->seek_flags |= AVSEEK_FLAG_ANY;
          }
@@ -914,6 +943,19 @@ index 1b9f7d9..12560f5 100644
      }
  
      c->cur_timestamp = seek_timestamp;
+diff --git a/libavformat/internal.h b/libavformat/internal.h
+index 8ed4ee1..0070df5 100644
+--- a/libavformat/internal.h
++++ b/libavformat/internal.h
+@@ -27,7 +27,7 @@
+ #include "avformat.h"
+ #include "os_support.h"
+ 
+-#define MAX_URL_SIZE 4096
++#define MAX_URL_SIZE 8192
+ 
+ /** size of probe buffer, for guessing file type from file contents */
+ #define PROBE_BUF_MIN 2048
 diff --git a/libavformat/mov.c b/libavformat/mov.c
 index 6ec6ebf..173f630 100644
 --- a/libavformat/mov.c

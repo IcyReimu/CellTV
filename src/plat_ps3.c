@@ -28,6 +28,7 @@
 #include <io/pad.h>
 #include <audio/audio.h>
 #include <net/net.h>
+#include <net/netctl.h>
 #include "celltv.h"
 
 SYS_PROCESS_PARAM(1001, 0x100000);
@@ -46,12 +47,13 @@ const char *plat_usb_path(int i)
 static FILE *g_log; static Mutex *g_loglock;
 void plat_log(const char *f, ...)
 {
-    va_list a; static int lines;
+    va_list a; static int lines; static char l[1024]; char *p;
     if (!g_log || lines > 3000) return;
     mutex_lock(g_loglock);
     fprintf(g_log, "%6lld ", (long long)(now_us() / 1000 % 10000000));
-    va_start(a, f); vfprintf(g_log, f, a); va_end(a);
-    fputc('\n', g_log); fflush(g_log); lines++;
+    va_start(a, f); vsnprintf(l, sizeof l, f, a); va_end(a);
+    for (p = l; *p; p++) if (*p == '\n') *p = ' ';                /* one line each */
+    fputs(l, g_log); fputc('\n', g_log); fflush(g_log); lines++;
     mutex_unlock(g_loglock);
 }
 
@@ -198,8 +200,8 @@ int frames_alloc(Frame *f, int n)
     return 0;
 }
 
-/* Scales a rectangle from main memory to the screen with the RSX. */
-static void blit(u32 off, u32 pitch, int sx, int sy, int sw, int sh, int dx, int dy, int w, int h)
+/* Scales a rectangle with the RSX. from: where it is, GCM_TRANSFER_MAIN_TO_LOCAL or GCM_TRANSFER_LOCAL_TO_LOCAL */
+static void copy(u32 from, u32 off, u32 pitch, int sx, int sy, int sw, int sh, u32 to, u32 tpitch, int dx, int dy, int w, int h)
 {
     gcmTransferScale s; gcmTransferSurface d;
     if (w < 2 || h < 2 || sw < 2 || sh < 2) return;
@@ -213,9 +215,30 @@ static void blit(u32 off, u32 pitch, int sx, int sy, int sw, int sh, int dx, int
     s.ratioX = rsxGetFixedSint32((float)sw / w); s.ratioY = rsxGetFixedSint32((float)sh / h);
     s.inX = 0; s.inY = 0; s.inW = sw & ~1; s.inH = sh & ~1;
     s.pitch = pitch; s.offset = off + sy * pitch + sx * 4;            /* sx: a multiple of 16 */
-    d.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8; d.pitch = dpitch; d.offset = doff[fb];
-    rsxSetTransferScaleMode(ctx, GCM_TRANSFER_MAIN_TO_LOCAL, GCM_TRANSFER_SURFACE);
+    d.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8; d.pitch = tpitch; d.offset = to;
+    rsxSetTransferScaleMode(ctx, from, GCM_TRANSFER_SURFACE);
     rsxSetTransferScaleSurface(ctx, &s, &d);
+}
+/* From main memory to the screen */
+static void blit(u32 off, u32 pitch, int sx, int sy, int sw, int sh, int dx, int dy, int w, int h)
+{ copy(GCM_TRANSFER_MAIN_TO_LOCAL, off, pitch, sx, sy, sw, sh, doff[fb], dpitch, dx, dy, w, h); }
+
+/* The same for a much smaller size: by half as often as needed, because the chip looks at no more than four pixels
+ * for each new one. Going there in one step would leave lines out, and fine details would flicker. */
+static void blit_small(u32 off, u32 pitch, int sx, int sy, int sw, int sh, int dx, int dy, int w, int h)
+{
+    enum { TW = 1024, TH = FRAME_H }; static u32 at[2]; static int state; u32 from = GCM_TRANSFER_MAIN_TO_LOCAL; int i;
+    if (!state) {
+        void *m = rsxMemalign(64, 2 * TW * TH * 4);
+        state = m ? 1 : -1;
+        if (m) { rsxAddressToOffset(m, &at[0]); at[1] = at[0] + TW * TH * 4; }
+    }
+    for (i = 0; state > 0 && (sw > 2 * w || (sh > 2 * h && sw <= TW)); i ^= 1) {
+        int tw = sw > 2 * w ? sw / 2 & ~1 : sw, th = sh > 2 * h ? sh / 2 & ~1 : sh;
+        copy(from, off, pitch, sx, sy, sw, sh, at[i], TW * 4, 0, 0, tw, th);
+        from = GCM_TRANSFER_LOCAL_TO_LOCAL; off = at[i]; pitch = TW * 4; sx = sy = 0; sw = tw; sh = th;
+    }
+    copy(from, off, pitch, sx, sy, sw, sh, doff[fb], dpitch, dx, dy, w, h);
 }
 
 /* Black, copied from unused lines below the first canvas. Clearing the screen instead had no effect in
@@ -283,35 +306,43 @@ static void bar_glass(u32 off, int sy, int sh, int dx, int dy, int w, int h, flo
     rsxDrawVertexEnd(ctx);
 }
 
+/* The picture in an area of the screen, with black where it does not reach. shape: of the area */
+static void picture(Frame *f, int x, int y, int w, int h, float shape)
+{
+    int half = f->interlaced && f->h > 400; Place p;                  /* one field: no combing */
+    app_place(f, w, h, shape, &p);
+    blit_small(f->gpu, f->stride << half, p.fx, p.fy, p.fw, p.fh, x + p.x, y + p.y, p.w, p.h);
+    black(x, y, w, p.y); black(x, y + p.y + p.h, w, h - p.y - p.h);
+    black(x, y + p.y, p.x, p.h); black(x + p.x + p.w, y + p.y, w - p.x - p.w, p.h);
+}
+
 static void present(Frame *f)
 {
     enum { RIM = 16 };
-    int y0 = 0, dy = 0, o = app_overlay(&y0, &dy), x, y, w, h, r, b; u32 c = canvas_off[cv], cp = UI_W * 4;
+    int y0 = 0, dy = 0, o = app_overlay(&y0, &dy), x, y, w, h, r, b; u32 c = canvas_off[cv], cp = UI_W * 4; float shape; Rect m;
     /* the area that is used: all of the screen, or less if the television hides the edges */
     app_screen_size(&w, &h);
     w = (int)dw * w / 100 & ~3; h = (int)dh * h / 100 & ~3; x = ((int)dw - w) / 2 & ~1; y = ((int)dh - h) / 2 & ~1;
-    r = (int)dw - x - w; b = (int)dh - y - h;
+    r = (int)dw - x - w; b = (int)dh - y - h; shape = app_shape() * w * dh / ((float)h * dw);
     if (o == 2) {
         blit(c, cp, 0, 0, UI_W, UI_H, x, y, w, h);
         /* the outermost pixels are stretched to the edge, so that the menu does not look cut out */
         blit(c, cp, 0, 0, RIM, UI_H, 0, y, x, h); blit(c, cp, UI_W - RIM, 0, RIM, UI_H, x + w, y, r, h);
         blit(c, cp, 0, 0, UI_W, 4, 0, 0, dw, y); blit(c, cp, 0, UI_H - 4, UI_W, 4, 0, y + h, dw, b);
-    } else {
-        Place p = { w / 2, h / 2, 0, 0 }; int n;
-        if (f) {
-            int half = f->interlaced && f->h > 400;                  /* one field: no combing */
-            app_place(f, w, h, app_shape() * w * dh / ((float)h * dw), &p);
-            blit(f->gpu, f->stride << half, p.fx, p.fy, p.fw, p.fh, x + p.x, y + p.y, p.w, p.h);
+        if (f && app_mini(&m)) {
+            int l = m.x * w / UI_W & ~1, t = m.y * h / UI_H & ~1;
+            picture(f, x + l, y + t, ((m.x + m.w) * w / UI_W & ~1) - l, ((m.y + m.h) * h / UI_H & ~1) - t, shape);
         }
+    } else {
+        int n;
+        if (f) picture(f, x, y, w, h, shape); else black(x, y, w, h);
         /* everything around it */
-        p.x += x; p.y += y;
-        black(0, 0, dw, p.y); black(0, p.y + p.h, dw, dh - p.y - p.h);
-        black(0, p.y, p.x, p.h); black(p.x + p.w, p.y, dw - p.x - p.w, p.h);
+        black(0, 0, dw, y); black(0, y + h, dw, b); black(0, y, x, h); black(x + w, y, r, h);
         if ((n = app_toast()) > 1) blit(c, cp, TOAST_X, TOAST_H - n, TOAST_W, n, x + TOAST_X * w / UI_W, y, TOAST_W * w / UI_W, n * h / UI_H);
         { const Rect *s; for (n = app_subs(&s, &dy); n > 0; n--, s++) { int l = s->x * w / UI_W, t = (s->y + dy) * h / UI_H; blit(c, cp, s->x, s->y, s->w, s->h, x + l, y + t, (s->x + s->w) * w / UI_W - l, (s->y + dy + s->h) * h / UI_H - t); } }
         if (o == 1) {
             int a = (y0 + dy) * h / UI_H & ~1; float solid = app_bar_solid();
-            if (solid < 1 && glass_init()) bar_glass(c, y0, UI_H - y0 - dy, x, y + a, w, h - a, solid);
+            if (app_bar_blend() && glass_init()) bar_glass(c, y0, UI_H - y0 - dy, x, y + a, w, h - a, solid);
             else blit(c, cp, 0, y0, UI_W, UI_H - y0 - dy, x, y + a, w, h - a);
         }
     }
@@ -323,6 +354,41 @@ static void present(Frame *f)
     rsxFlushBuffer(ctx);
     gcmSetWaitFlip(ctx);
     fb ^= 1;
+}
+
+/* ---- about the console ---- */
+static void size_text(char *o, size_t n, double mb) { snprintf(o, n, mb >= 1000 ? "%.1f GB" : "%.0f MB", mb >= 1000 ? mb / 1000 : mb); }
+void plat_about(int what, char *o, size_t n)
+{
+    union net_ctl_info i; s32 state = 0; int on = !netCtlGetState(&state) && state == NET_CTL_STATE_IPObtained; FILE *f; char l[64]; const char *p;
+    o[0] = 0; memset(&i, 0, sizeof i);
+    switch (what) {
+    case ABOUT_LINK:
+        if (!on) { snprintf(o, n, state > 0 ? "Connecting…" : "Not connected"); break; }
+        if (netCtlGetInfo(NET_CTL_INFO_DEVICE, &i)) { snprintf(o, n, "Connected"); break; }
+        if (i.device != NET_CTL_DEVICE_WIRELESS) { snprintf(o, n, "Cable"); break; }
+        memset(&i, 0, sizeof i);
+        if (netCtlGetInfo(NET_CTL_INFO_RSSI, &i) || !i.rssi || i.rssi > 100) snprintf(o, n, "Wi-Fi"); else snprintf(o, n, "Wi-Fi, signal %d%%", i.rssi);
+        break;
+    case ABOUT_IP: if (on && !netCtlGetInfo(NET_CTL_INFO_IP_ADDRESS, &i)) snprintf(o, n, "%.15s", i.ip_address); break;
+    case ABOUT_ROUTER: if (on && !netCtlGetInfo(NET_CTL_INFO_DEFAULT_ROUTE, &i)) snprintf(o, n, "%.15s", i.default_route); break;
+    case ABOUT_DNS: if (on && !netCtlGetInfo(NET_CTL_INFO_PRIMARY_DNS, &i)) snprintf(o, n, "%.15s", i.primary_dns); break;
+    case ABOUT_HEAT: {
+        /* only with custom firmware; the degrees are in the highest byte */
+        volatile u32 cpu = 0, rsx = 0; s32 a, b;
+        { lv2syscall2(383, 0, (u64)&cpu); a = (s32)p1; } { lv2syscall2(383, 1, (u64)&rsx); b = (s32)p1; }
+        if (!a && !b && cpu >> 24 > 9 && cpu >> 24 < 120 && rsx >> 24 > 9 && rsx >> 24 < 120) snprintf(o, n, "CPU %u °C, RSX %u °C", (unsigned)(cpu >> 24), (unsigned)(rsx >> 24));
+        break;
+    }
+    case ABOUT_SYSTEM:
+        if (!(f = fopen("/dev_flash/vsh/etc/version.txt", "r"))) break;
+        /* release:04.9100: */
+        if (fgets(l, sizeof l, f) && (p = strchr(l, ':')) && atof(p + 1) > 0) snprintf(o, n, "%.2f", atof(p + 1));
+        fclose(f); break;
+    case ABOUT_SCREEN: snprintf(o, n, "%u x %u, %s", (unsigned)dw, (unsigned)dh, daspect < 1.5f ? "4:3" : "16:9"); break;
+    case ABOUT_SPACE: { volatile u64 all = 0, room = 0; { lv2syscall3(840, (u64)"/dev_hdd0", (u64)&all, (u64)&room); if (p1) break; } if (room) size_text(o, n, room / 1e6); break; }
+    case ABOUT_MEMORY: { volatile u32 m[2] = { 0, 0 }; { lv2syscall1(352, (u64)&m[0]); if (p1) break; } if (m[0]) snprintf(o, n, "%u of %u MB", (unsigned)(m[1] >> 20), (unsigned)(m[0] >> 20)); break; }
+    }
 }
 
 /* ---- sound ---- */
@@ -498,6 +564,7 @@ int main(void)
     sysUtilRegisterCallback(SYSUTIL_EVENT_SLOT0, on_event, NULL);
     sysModuleLoad(SYSMODULE_NET);
     if (netInitialize() < 0) LOG("network did not start");
+    sysModuleLoad(SYSMODULE_NETCTL); netCtlInit();
     if (net_init()) LOG("HTTPS did not start");
     if (player_init()) fatal_exit("player");
     sounds_init();
@@ -514,7 +581,7 @@ int main(void)
         sysUtilCheckCallback();
         osk_poll();
         app_input(pad_read());
-        f = player_frame();
+        f = player_frame();                            /* before drawing: always at the same moment of a refresh, or pictures get skipped */
         if (app_draw(canvas[cv ^ 1])) cv ^= 1;
         present(f);
     }

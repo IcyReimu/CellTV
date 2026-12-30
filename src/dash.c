@@ -14,7 +14,7 @@
 #include <time.h>
 #include "celltv.h"
 
-#define ADDR     4096
+#define ADDR     URL_SIZE
 #define BIGGEST  (4 * 1024 * 1024)
 #define PERIODS  64
 #define KEEP     24                    /* how many pieces a live playlist holds */
@@ -379,7 +379,7 @@ static int refresh(Dash *d)
     if (timeline) { if (wait > 5 * SECOND) wait = 5 * SECOND; if (wait < 1500000) wait = 1500000; }
     else if (wait < 10 * SECOND) wait = 10 * SECOND;       /* the clock says which pieces there are */
     if (now_us() - d->fetched >= wait) {
-        char err[200]; Http *h = http_open(d->url, d->headers, 0, 0, HTTP_KEEP, d->abort_flag, NULL, err, sizeof err);
+        char err[ERR_SIZE]; Http *h = http_open(d->url, d->headers, 0, 0, HTTP_KEEP, d->abort_flag, NULL, err, sizeof err);
         /* the address that this one led to can expire */
         if (!h && strcmp(d->url, d->origin)) h = http_open(d->origin, d->headers, 0, 0, HTTP_KEEP, d->abort_flag, NULL, err, sizeof err);
         if (h && !fetch(d, h)) d->fails = 0;
@@ -396,13 +396,14 @@ Dash *dash_open(const char *origin, const char *headers, Http *h, volatile int *
     if (!d) { http_close(h); snprintf(err, esz, "Out of memory."); return NULL; }
     snprintf(d->origin, sizeof d->origin, "%s", origin); d->headers = headers; d->abort_flag = abort_flag;
     d->ahead = d->t[0].last = d->t[1].last = -NEVER;
-    if (fetch(d, h)) { snprintf(err, esz, "The channel's list of pieces did not arrive whole."); goto fail; }
+    if (fetch(d, h)) { snprintf(err, esz, "The channel's list of pieces did not arrive whole."); err_more(err, esz, "DASH: the MPD is incomplete or too large."); goto fail; }
     read_doc(d);
     if (!d->t[VIDEO].n && (d->locked || d->video_other)) {
         snprintf(err, esz, d->locked ? "This channel is copy-protected (DRM), so CellTV cannot play it." : "This channel's video is in a format that the PS3 cannot decode.");
+        err_more(err, esz, d->locked ? "DASH with ContentProtection in the MPD." : "DASH without H.264 (avc1) video of 1080p or less.");
         goto fail;
     }
-    if (!d->t[VIDEO].n && !d->t[AUDIO].n) { snprintf(err, esz, "This channel is sent in a form of DASH that CellTV does not know."); goto fail; }
+    if (!d->t[VIDEO].n && !d->t[AUDIO].n) { snprintf(err, esz, "This channel is sent in a form of DASH that CellTV does not know."); err_more(err, esz, "The MPD has no SegmentTemplate or SegmentList that can be used."); goto fail; }
     /* picture and sound begin with the same piece */
     if (d->live && d->t[VIDEO].n && d->t[AUDIO].n) {
         int64_t end[2];

@@ -23,7 +23,7 @@ FLAGS   := -O2 -Wall -Wno-format-truncation -mcpu=cell $(MACHDEP) -fno-strict-al
 SRC     := $(wildcard src/*.c)
 OBJ     := $(SRC:src/%.c=$(B)/%.o) $(B)/cacert_pem.o $(B)/font_ttf.o
 TLSOBJ  := $(patsubst $(MBEDTLS)/library/%.c,$(B)/tls/%.o,$(wildcard $(MBEDTLS)/library/*.c))
-LIBS    := -L$(FFMPEG)/lib -lavformat -lavcodec -lavutil -lvdec -lnet -lsysmodule -lrsx -lgcm_sys -laudio -lio -lsysutil -lrt -llv2 -lm
+LIBS    := -L$(FFMPEG)/lib -lavformat -lavcodec -lavutil -lvdec -lnet -lnetctl -lsysmodule -lrsx -lgcm_sys -laudio -lio -lsysutil -lrt -llv2 -lm
 
 .PHONY: all clean extra release shaders
 .SECONDARY:

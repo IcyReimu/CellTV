@@ -112,17 +112,17 @@ VDec *vdec_open(int mpeg2, const VDecOut *o, char *err, size_t esz)
     int mod = mpeg2 ? SYSMODULE_VDEC_MPEG2 : SYSMODULE_VDEC_H264;
     if (!loaded[mpeg2]) {
         r = sysModuleLoad(mod);
-        if (r) { snprintf(err, esz, "The PS3's video decoder is not available (0x%x).", (unsigned)r); return NULL; }
+        if (r) { snprintf(err, esz, "The PS3's video decoder is not available."); err_more(err, esz, "sysModuleLoad: 0x%x", (unsigned)r); return NULL; }
         loaded[mpeg2] = 1;
     }
     memset(&t, 0, sizeof t); memset(&a, 0, sizeof a); memset(&c, 0, sizeof c);
     t.codec_type = mpeg2 ? VDEC_CODEC_TYPE_MPEG2 : VDEC_CODEC_TYPE_H264;
     t.profile_level = mpeg2 ? VDEC_MPEG2_MP_HL : 42;
     r = vdecQueryAttr(&t, &a);
-    if (r) { snprintf(err, esz, "The PS3's video decoder did not answer (0x%x).", (unsigned)r); return NULL; }
+    if (r) { snprintf(err, esz, "The PS3's video decoder did not answer."); err_more(err, esz, "vdecQueryAttr: 0x%x", (unsigned)r); return NULL; }
     d = calloc(1, sizeof *d);
     if (d) d->mem = decoder_memory(a.mem_size);
-    if (!d || !d->mem) { free(d); snprintf(err, esz, "Not enough memory for the video decoder. Restart " APP_NAME " and try again."); return NULL; }
+    if (!d || !d->mem) { free(d); snprintf(err, esz, "Not enough memory for the video decoder. Restart " APP_NAME " and try again."); err_more(err, esz, "The decoder needs %u MB in one piece.", (unsigned)(a.mem_size >> 20)); return NULL; }
     d->mpeg2 = mpeg2; d->o = *o;
     c.mem_addr = (u32)(u64)d->mem; c.mem_size = a.mem_size;
     c.ppu_thread_prio = 900; c.ppu_thread_stack_size = 0x4000;
@@ -130,7 +130,7 @@ VDec *vdec_open(int mpeg2, const VDecOut *o, char *err, size_t esz)
     cl.fn = (u32)__get_opd32(cb); cl.arg = (u32)(u64)d;
     r = vdecOpen(&t, &c, &cl, &d->h);
     if (!r) { r = vdecStartSequence(d->h); if (r) vdecClose(d->h); }
-    if (r) { snprintf(err, esz, "The PS3's video decoder did not start (0x%x).", (unsigned)r); free(d); return NULL; }
+    if (r) { snprintf(err, esz, "The PS3's video decoder did not start."); err_more(err, esz, "vdecOpen: 0x%x, %u MB", (unsigned)r, (unsigned)(a.mem_size >> 20)); free(d); return NULL; }
     LOG("decoder open, %u kB", (unsigned)(a.mem_size / 1024));
     return d;
 }

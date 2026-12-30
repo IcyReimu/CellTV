@@ -1,5 +1,19 @@
 # Changes
 
+## 0.8.0
+
+A mini player that keeps the channel on while you use the menus.
+
+- **Mini player:** go back from a channel and it carries on in a small picture, with sound, while you look through the
+  lists, the guide or the settings. L2 brings it back to full screen and R2 closes it. You can turn it off under
+  Settings > Appearance.
+- **Information:** a new page in the settings with your network, internet connection, IP address, subscription, console
+  temperature, free space and more.
+- **Better error messages:** below each one is now a line with the technical reason. If another try may help, CellTV
+  does that by itself, up to three times. If your login was refused, Select takes you straight to your playlist.
+- **Free channels:** playlists such as those for Pluto TV hold passes that run out, often after a day, and CellTV says so
+  now. Changing channels quickly no longer ends in "No picture or sound found", or in sound without a picture.
+
 ## 0.7.1
 
 A see-through bar, and a volume for the menu's sounds.

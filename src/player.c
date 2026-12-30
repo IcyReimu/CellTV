@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <math.h>
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
@@ -31,7 +32,7 @@ static struct {
     Mutex *m;
     Thread *session;
     /* request */
-    char spec[4096]; int live, pending; int64_t start;
+    char spec[URL_SIZE]; int live, pending; int64_t start;
     volatile int abort;                   /* ends the current session */
     volatile int quit, gone;              /* the program ends; the session thread has ended */
     /* session */
@@ -43,7 +44,7 @@ static struct {
     int64_t t0, dur;                      /* start time and length of the stream */
     int64_t seek; int seek_req;
     char headers[1024]; int pieces;
-    Http *ready; char ready_url[4096];    /* already connected, for the first who asks for this address */
+    Http *ready; char ready_url[URL_SIZE];    /* already connected, for the first who asks for this address */
     Dash *dash;                           /* the channel is DASH; FFmpeg gets playlists made here */
     AVCodecContext *actx; VDec *vd; AVBSFContext *bsf; int mpeg2;
     char vinfo[96], ainfo[96];
@@ -56,14 +57,16 @@ static struct {
     int64_t delay;                        /* of the sound against the pictures */
     /* pictures */
     Frame f[NFRAMES]; Frame *cur, *prev;
-    int64_t last_shown; int shown, dropped; int64_t fps_t; int fps_n; float fps;
+    int64_t last_shown; int shown, dropped, late, refused, passing, pictured, nopic;
+    /* pictured: 1 = the playlist promises a picture, 2 = it does not say. nopic: opened again so often because it was missing */
+    int64_t fps_t; int fps_n; float fps;
     /* subtitles: of all languages if they lie between the pictures anyway, otherwise only of the chosen one */
     SubTrack sub[SUBS_MAX]; int sub_stream[SUBS_MAX], nsub, sub_pics, sub_on, sub_all, sub_req; char sub_lang[16];
 } P;
 
 /* ---- FFmpeg's network, see libavformat/celltvproto.c ---- */
 int celltv_net_aborted(void) { return P.abort; }
-static char g_neterr[256];
+static char g_neterr[ERR_SIZE];
 typedef struct { Http *h; char *text; int n, at; char *url; } Net;         /* a connection, or a playlist made here */
 #define MADE_HERE "http://celltv.invalid/"
 static const char *const dash_url[2] = { MADE_HERE "picture.m3u8", MADE_HERE "sound.m3u8" };
@@ -510,6 +513,7 @@ Frame *player_frame(void)
                 if (!g || g->pts > c) break;
                 f->state = 0; P.dropped++; f = g;
             }
+            if (f->pts < c - 25000) P.late++;       /* more than one refresh after its time */
             show(f);
         }
     }
@@ -534,7 +538,7 @@ static int attr(const char *l, const char *name, char *out, size_t osz)
     return 1;
 }
 
-#define ADDR 4096                      /* room for an address */
+#define ADDR URL_SIZE                     /* room for an address */
 /* a playlist with one picture and its sound: address of the sound, data rate, address of the picture */
 #define TWO_STREAMS "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",DEFAULT=YES,URI=\"%s\"\n#EXT-X-STREAM-INF:BANDWIDTH=%ld,AUDIO=\"a\"\n%s\n"
 
@@ -544,16 +548,20 @@ static int attr(const char *l, const char *name, char *out, size_t osz)
  * with just these two instead. Without versions, url stays as it is. */
 static char *best_version(char *t, const char *base, char *url)
 {
-    char *l, *save, *copy = strdup(t), *out = NULL, best[ADDR] = "", v[ADDR], g[128] = "", group[128] = ""; long bw = -1, most = -1;
+    char *l, *save, *copy = strdup(t), *out = NULL, best[ADDR] = "", v[ADDR], g[128] = "", group[128] = "", what[64] = "", size[64] = ""; long bw = -1, most = -1; long long rank = -1; int pic = 0, n = 0;
     for (l = strtok_r(t, "\r\n", &save); l; l = strtok_r(NULL, "\r\n", &save)) {
         if (!strncmp(l, "#EXT-X-STREAM-INF", 17)) {
-            char *x;
+            char *x; int named; n++;
             bw = attr(l, "BANDWIDTH", v, sizeof v) ? atol(v) : 1;
-            if (attr(l, "RESOLUTION", v, sizeof v) && (x = strchr(v, 'x')) && atoi(x + 1) > 1088) bw = 0;
-            if (attr(l, "CODECS", v, sizeof v) && (strstr(v, "hvc1") || strstr(v, "hev1") || strstr(v, "dvh") || strstr(v, "av01") || strstr(v, "vp09"))) bw = 0;
+            /* a picture goes before a higher rate: some lists also have a version with only the sound */
+            pic = bw > 400000 ? 1 : 2;
+            if ((named = attr(l, "CODECS", v, sizeof v))) pic = strstr(v, "avc") || strstr(v, "mp4v");
+            if (named && (strstr(v, "hvc1") || strstr(v, "hev1") || strstr(v, "dvh") || strstr(v, "av01") || strstr(v, "vp09"))) bw = 0;
+            if (attr(l, "RESOLUTION", what, sizeof what)) { pic = 1; if ((x = strchr(what, 'x')) && atoi(x + 1) > 1088) bw = 0; }
             attr(l, "AUDIO", g, sizeof g);
         } else if (*l != '#' && bw >= 0) {
-            if (bw > most) { most = bw; url_resolve(best, sizeof best, base, l); snprintf(group, sizeof group, "%s", g); }
+            long long r = bw + (bw > 0 && pic == 1 ? 1LL << 40 : 0);
+            if (r > rank) { rank = r; most = bw; P.pictured = pic; snprintf(size, sizeof size, "%s", what); url_resolve(best, sizeof best, base, l); snprintf(group, sizeof group, "%s", g); }
             bw = -1;
         }
     }
@@ -568,10 +576,11 @@ static char *best_version(char *t, const char *base, char *url)
         /* without an address of its own, the sound is in the same stream as the picture */
         if (sound && attr(sound, "URI", v, sizeof v) && (out = malloc(2 * ADDR + 256))) {
             char a[ADDR];
-            url_resolve(a, sizeof a, base, v);
+            url_resolve(a, sizeof a, base, v); P.pictured = 1;
             snprintf(out, 2 * ADDR + 256, TWO_STREAMS, a, most + 1, best);
         } else snprintf(url, ADDR, "%s", best);
     }
+    if (best[0]) LOG("%d versions, taking %ld kbit/s %s%s%s", n, most / 1000, size, P.pictured == 1 ? "" : P.pictured ? ", picture unknown" : ", no picture", out ? ", sound apart" : "");
     free(copy);
     return out;
 }
@@ -597,7 +606,7 @@ static const char *g_channel;
 int celltv_net_live(void) { return P.live; }
 int celltv_net_again(int two, char **picture, char **sound)
 {
-    char err[200], *url, *text = NULL, *l, *save; Http *h;
+    char err[ERR_SIZE], *url, *text = NULL, *l, *save; Http *h;
     if (!g_channel || P.dash || !(url = malloc(ADDR))) return -1;
     snprintf(url, ADDR, "%s", g_channel);
     if ((h = http_open(url, P.headers, 0, 0, HTTP_KEEP, &P.abort, NULL, err, sizeof err))) {
@@ -621,29 +630,59 @@ static const char *host_name(const char *url, char *o, size_t n)
     return o;
 }
 
+/* Free channels often come with a pass in their address (a JWT) that is only good for a day or so. If the server says
+ * no, a look inside tells whether that is why. */
+static long long pass_ends(const char *url)
+{
+    const char *p = strstr(url, "eyJ"), *x; char t[ADDR]; int n = 0, bits = 0; unsigned v = 0;
+    if (!p || !(p = strchr(p, '.'))) return 0;
+    for (p++; n < ADDR - 1; p++) {
+        int c = *p, d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '-' || c == '+' ? 62 : c == '_' || c == '/' ? 63 : -1;
+        if (d < 0) break;
+        v = v << 6 | d; bits += 6;
+        if (bits >= 8) { bits -= 8; t[n++] = v >> bits & 255; }
+    }
+    t[n] = 0; x = strstr(t, "\"exp\":");
+    return x ? atoll(x + 6) : 0;
+}
+
 /* Finds out what an address leads to: many forward to another server, and what comes back can be the stream
  * itself or a playlist. Afterwards url is what FFmpeg should open; if *text is set, that is the playlist to
  * begin with. Returns -1 if there is nothing to play. */
 static int look_ahead(char *url, char **text, char *err, size_t esz)
 {
-    char first[512], h1[100], h2[100]; Http *h; int n, dash; size_t pl = strcspn(url, "?#");
+    char first[512], h1[100], h2[100]; Http *h; int n, dash, status; size_t pl = strcspn(url, "?#");
     *text = NULL;
     if (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8)) return 0;
     if (pl > 5 && !strncasecmp(url + pl - 5, ".m3u8", 5)) P.pieces = 1;
     host_name(url, h1, sizeof h1);
-    h = http_open(url, P.headers, 0, 0, P.pieces ? HTTP_KEEP : 0, &P.abort, NULL, err, esz);
-    if (!h) { if (!P.abort) LOG("%s: %s", h1, err); return -1; }
+    h = http_open(url, P.headers, 0, 0, P.pieces ? HTTP_KEEP : 0, &P.abort, &status, err, esz);
+    if (!h) {
+        P.passing = status <= 0 || status == 408 || status == 429 || (status >= 500 && status < 600);
+        if (status == 401 || status == 403) {
+            long long left = pass_ends(url), m; P.refused = 1;
+            if (left > 0) {
+                const char *more = strchr(err, '\n'); char kept[200];
+                left -= time(NULL); m = llabs(left) / 60; snprintf(kept, sizeof kept, "%s", more ? more + 1 : "");
+                if (left < 0) { P.refused = 2; snprintf(err, esz, "This playlist has expired. Its channels only work for a limited time, often one day."); err_more(err, esz, "%s", kept); }
+                if (m >= 2880) err_more(err, esz, left < 0 ? "The pass in the address (JWT) ran out %lld days ago." : "The pass in the address (JWT) is good for another %lld days.", m / 1440);
+                else err_more(err, esz, left < 0 ? "The pass in the address (JWT) ran out %lld h %lld min ago." : "The pass in the address (JWT) is good for another %lld h %lld min.", m / 60, m % 60);
+            }
+        }
+        if (!P.abort) LOG("%s: %s", h1, err);
+        return -1;
+    }
     host_name(http_url(h), h2, sizeof h2);
     if (strcmp(h1, h2)) LOG("%s forwards to %s", h1, h2);
     if (strcasestr(http_url(h), "video_no_available")) {
-        http_close(h); snprintf(err, esz, "The broadcaster does not offer this channel in your country."); LOG("%s: not in this country", h1);
+        http_close(h); snprintf(err, esz, "The broadcaster does not offer this channel in your country."); err_more(err, esz, "%.80s sent the clip \"video_no_available\" instead of the channel.", h2); LOG("%s: not in this country", h1);
         return -1;
     }
     if (take_playlist(h, url, text)) { LOG("%s: a playlist", h2); return 0; }
     n = http_peek(h, first, sizeof first - 1); first[n > 0 ? n : 0] = 0;
     dash = strstr(first, "<MPD") || (strstr(first, "<?xml") && pl > 4 && !strncasecmp(url + pl - 4, ".mpd", 4));
     if (dash) {
-        char try[ADDR], e[200]; const char *isml = strstr(url, ".isml/"), *dir = strstr(url, "/DASH/"); int i, base = (int)pl - 4;
+        char try[ADDR], e[ERR_SIZE]; const char *isml = strstr(url, ".isml/"), *dir = strstr(url, "/DASH/"); int i, base = (int)pl - 4;
         P.dash = dash_open(url, P.headers, h, &P.abort, err, esz);
         if (P.dash) {
             int v = dash_has(P.dash, 0), a = dash_has(P.dash, 1);
@@ -665,7 +704,7 @@ static int look_ahead(char *url, char **text, char *err, size_t esz)
             http_close(h);
         }
     } else if (strcasestr(first, "<html") || strcasestr(first, "<!doctype")) {
-        http_close(h); snprintf(err, esz, "This address leads to a web page, not to a channel.");
+        http_close(h); snprintf(err, esz, "This address leads to a web page, not to a channel."); err_more(err, esz, "%.80s sent HTML instead of video. Often a login page, a block or a notice.", h2);
     } else {
         /* the stream itself: FFmpeg goes on with this connection, as many accounts allow only one */
         P.ready = h; snprintf(P.ready_url, sizeof P.ready_url, "%s", url);
@@ -675,7 +714,8 @@ static int look_ahead(char *url, char **text, char *err, size_t esz)
     return -1;
 }
 
-static int interrupted(void *x) { return P.abort; }
+static int64_t open_until;                         /* a live channel has to show what it is by then */
+static int interrupted(void *x) { return P.abort || (open_until && now_us() > open_until); }
 
 /* A copy that may be freed on another thread. FFmpeg takes some packets from stores of buffers, and is built
  * without threads, so nothing protects those stores: such a buffer has to go back on the thread it came to. */
@@ -704,6 +744,7 @@ static AVFormatContext *open_input(const char *address, char *err, size_t esz)
     if (!url) { snprintf(err, esz, "Out of memory."); return NULL; }
     snprintf(url, ADDR, "%s", address); err[0] = 0;
     dash_close(P.dash); P.dash = NULL;                       /* of the connection before */
+    P.passing = P.pictured = 0;
     if (look_ahead(url, &text, err, esz) || P.abort || !(f = avformat_alloc_context())) goto out;
     f->interrupt_callback.callback = interrupted;
     f->probesize = P.live ? 2000000 : 5000000;
@@ -717,20 +758,22 @@ static AVFormatContext *open_input(const char *address, char *err, size_t esz)
         if (!pb) { av_free(b); avformat_free_context(f); f = NULL; goto out; }
         f->pb = pb;
     }
-    g_neterr[0] = 0;
+    g_neterr[0] = 0; open_until = P.live ? now_us() + 15000000 : 0;
     r = avformat_open_input(&f, url, text ? av_find_input_format("hls") : NULL, &o);
     if (r < 0) {
-        char e[64]; av_strerror(r, e, sizeof e);
+        char e[64]; P.passing = 1; av_strerror(r, e, sizeof e);
         if (!P.abort) LOG("open_input: %s", e);
         snprintf(err, esz, "%s", g_neterr[0] ? g_neterr : "This stream has a format that CellTV cannot read.");
+        if (!g_neterr[0]) err_more(err, esz, "FFmpeg: %s (%d)", e, r);
         f = NULL;
     } else if (avformat_find_stream_info(f, NULL) < 0) LOG("find_stream_info failed");
+    open_until = 0;
     /* the text was only needed to get started */
     if (f && text) f->pb = NULL;
 out:
     if (pb) { av_freep(&pb->buffer); avio_context_free(&pb); }
     if (P.ready) { http_close(P.ready); P.ready = NULL; }
-    if (!f && !err[0]) snprintf(err, esz, "This channel could not be opened.");
+    if (!f && !err[0]) { snprintf(err, esz, "This channel could not be opened."); err_more(err, esz, "FFmpeg gave no reason."); }
     av_dict_free(&o); free(text); free(url);
     return f;
 }
@@ -763,10 +806,11 @@ static int choose(AVFormatContext *f, int *vi, int *ai, char *verr, size_t vsz)
     }
     for (i = 0; i < (int)f->nb_streams; i++) if (i != *vi && i != *ai) f->streams[i]->discard = AVDISCARD_ALL;
     if (*vi < 0 && verr[0]) {
+        for (i = 0; i < (int)f->nb_streams; i++) { AVCodecParameters *c = f->streams[i]->codecpar; if (c->codec_type == AVMEDIA_TYPE_VIDEO) { char size[24] = ""; if (c->width > 0) snprintf(size, sizeof size, " %dx%d", c->width, c->height); err_more(verr, vsz, "%s%s, profile %d, in %.40s", avcodec_get_name(c->codec_id), size, c->profile, f->iformat ? f->iformat->name : "?"); break; } }
         for (i = 0; i < (int)f->nb_streams; i++) if (f->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) snprintf(P.vinfo, sizeof P.vinfo, "%s", avcodec_get_name(f->streams[i]->codecpar->codec_id));
         return -1;
     }
-    if (*vi < 0 && *ai < 0) { snprintf(verr, vsz, "No picture or sound found in this stream."); return -1; }
+    if (*vi < 0 && *ai < 0) { snprintf(verr, vsz, "No picture or sound found in this stream."); err_more(verr, vsz, "%.40s, %u streams, none of them of use", f->iformat ? f->iformat->name : "?", f->nb_streams); return -2; }
     return 0;
 }
 
@@ -843,7 +887,7 @@ static int setup(AVFormatContext *f, int vi, int ai, char *err, size_t esz)
         AVCodecParameters *c = f->streams[vi]->codecpar;
         VDecOut o = { frame_get, frame_put, NULL };
         P.mpeg2 = c->codec_id == AV_CODEC_ID_MPEG2VIDEO;
-        if (picture_filter(f->streams[vi], &P.bsf)) { snprintf(err, esz, "This video's header is damaged."); return -1; }
+        if (picture_filter(f->streams[vi], &P.bsf)) { snprintf(err, esz, "This video's header is damaged."); err_more(err, esz, "FFmpeg: the SPS and PPS of the H.264 video cannot be read."); return -1; }
         P.vd = vdec_open(P.mpeg2, &o, err, esz);
         if (!P.vd) return -1;
         snprintf(P.vinfo, sizeof P.vinfo, "%s", avcodec_get_name(c->codec_id));
@@ -861,17 +905,29 @@ static int run_session(char *url)
     AVFormatContext *f;
     Thread *ta = NULL, *tv = NULL;
     AVPacket *p = av_packet_alloc();
-    char err[256] = "";
-    int vi, ai, tries = 0, vi2, ai2, used, heap, again = 0, known = 0, astale = 0, vstale = 0;
-    int64_t good = now_us(), begun = good, other = 0;
+    char err[ERR_SIZE] = "";
+    int found, vi, ai, tries = 0, vi2, ai2, used, heap, again = 0, known = 0, astale = 0, vstale = 0;
+    int64_t good = now_us(), begun = good, other = 0, came = 0;
     Made am = {0}, vm = {0};
 
     g_channel = P.live ? url : NULL;
     plat_memory(&used, &heap);
     LOG("memory: %d kB used of %d kB", used, heap);
-    f = P.abort ? NULL : open_input(url, err, sizeof err);
+    /* The first piece of a free channel can be without picture or sound, right between two of its parts. A moment later
+     * it is there, so this is no reason to give up. */
+    for (used = 0; !P.abort; used++) {
+        int w, r;
+        f = open_input(url, err, sizeof err);
+        if (!P.live || used >= 5 || now_us() - begun > 6000000 || (!f && !(P.passing && P.pieces && used < 2))) break;
+        r = f ? choose(f, &vi, &ai, err, sizeof err) : -2;
+        if (r != -2 && (r || vi >= 0 || !P.pictured || (P.pictured == 2 && used > 1))) break;
+        LOG("%s, asking again", !f ? "could not be opened" : r ? "nothing in it yet" : "no picture yet");
+        avformat_close_input(&f);
+        for (w = 0; w <= used * 2 && !P.abort; w++) sleep_us(150000);
+    }
     if (!f || !p) { if (!P.abort) set_state(PL_ERROR, "%s", f ? "Out of memory." : err); goto out; }
-    if (choose(f, &vi, &ai, err, sizeof err) || setup(f, vi, ai, err, sizeof err)) { if (!P.abort) { LOG("cannot play: %s", err); set_state(PL_ERROR, "%s", err); } goto out; }
+    found = choose(f, &vi, &ai, err, sizeof err); P.passing = found == -2;
+    if (found || setup(f, vi, ai, err, sizeof err)) { if (!P.abort) { LOG("cannot play: %s", err); set_state(PL_ERROR, "%s", err); } goto out; }
     find_subs(f);
     if (P.has_a) made_for(&am, f->streams[ai]->codecpar);
     if (P.has_v) made_for(&vm, f->streams[vi]->codecpar);
@@ -889,6 +945,8 @@ static int run_session(char *url)
 
     while (!P.abort) {
         int r, total, stuck;
+        /* whatever the reason: the channel has a picture, so do not leave it at the sound */
+        if (P.live && !P.has_v && P.pictured == 1 && P.nopic < 3 && now_us() - begun > 8000000) { P.nopic++; LOG("still no picture, opening the channel again"); again = 1; break; }
         if (P.sub_req) {                           /* other subtitles, which the file has only been passing by so far */
             int i;
             P.sub_req = 0;
@@ -925,6 +983,11 @@ static int run_session(char *url)
                 if (!other) other = good;
                 if (good - other > 1500000 && !(P.has_v ? P.v.count : P.a.count)) { LOG("the channel changed its tracks"); av_packet_unref(p); other = 0; r = AVERROR_INVALIDDATA; goto reopen; }
             }
+            /* it began with sound only, and now there is a picture too */
+            if (P.live && !P.has_v && p->stream_index >= known && (s->codecpar->codec_id == AV_CODEC_ID_H264 || s->codecpar->codec_id == AV_CODEC_ID_MPEG2VIDEO)) {
+                if (!came) came = good;
+                if (good - came > 300000) { LOG("now there is a picture too"); again = 1; av_packet_free(&o); av_packet_unref(p); break; }
+            }
             if (o && v && s->codecpar->codec_id != vm.codec) { LOG("the picture is now %s", avcodec_get_name(s->codecpar->codec_id)); again = 1; av_packet_free(&o); av_packet_unref(p); break; }
             if (o && v && (vstale || made_differs(&vm, s->codecpar)) && !picture_filter(s, &bsf)) { change = 1; vstale = 0; made_for(&vm, s->codecpar); }
             if (o && a && (astale || made_differs(&am, s->codecpar)) && (actx = sound_decoder(s->codecpar))) {
@@ -955,7 +1018,13 @@ reopen:
         avformat_close_input(&f);
         while (!P.abort && !f) {
             int w;
-            if (++tries > 6 || now_us() - good > 60000000LL) { set_state(PL_ERROR, "The channel stopped sending. %s", err); goto out; }
+            if (++tries > 6 || now_us() - good > 60000000LL) {
+                char m[ERR_SIZE]; int first = strcspn(err, "\n");
+                snprintf(m, sizeof m, "The channel stopped sending. %.*s", first, err);
+                if (err[first]) err_more(m, sizeof m, "%s", err + first + 1);
+                err_more(m, sizeof m, "%d attempts to connect again in %d s.", tries - 1, (int)((now_us() - good) / 1000000));
+                P.passing = 1; set_state(PL_ERROR, "%s", m); goto out;
+            }
             for (w = 0; w < tries * 5 && !P.abort; w++) sleep_us(100000);
             if (!P.abort) f = open_input(url, err, sizeof err);
             /* between two parts of a channel there can be a moment without picture or sound: ask once more */
@@ -992,17 +1061,17 @@ out:
 
 static void session_thread(void *arg)
 {
-    static char spec[4096], url[4096];
+    static char spec[URL_SIZE], url[URL_SIZE];
     int again = 0;
     while (!P.quit) {
         int go = 0;
         mutex_lock(P.m);
         if (P.pending || (again && !P.abort)) {
-            if (P.pending) snprintf(spec, sizeof spec, "%s", P.spec);
+            if (P.pending) { snprintf(spec, sizeof spec, "%s", P.spec); P.nopic = 0; }
             P.pending = 0; go = 1; P.abort = 0;
             P.eof = P.adone = P.vdone = P.seek_req = P.seekable = P.playing = 0;
             P.vinfo[0] = P.ainfo[0] = 0; P.pieces = 0;
-            P.serial++; P.shown = P.dropped = P.fps_n = 0; P.fps = 0; P.fps_t = now_us();
+            P.serial++; P.shown = P.dropped = P.late = P.refused = P.fps_n = 0; P.fps = 0; P.fps_t = now_us();
             P.state = PL_OPENING; P.t0 = P.dur = 0; P.endpts = P.wpts = 0;
         }
         mutex_unlock(P.m);
@@ -1048,6 +1117,7 @@ void player_play(const char *spec, int live, int64_t start)
 void player_stop(void)
 {
     mutex_lock(P.m);
+    if (P.active && P.shown) LOG("%d pictures shown, %d skipped, %d late", P.shown, P.dropped, P.late);
     P.pending = 0; P.active = 0; P.state = PL_IDLE; P.abort = 1;
     mutex_unlock(P.m);
 }
@@ -1112,7 +1182,7 @@ void player_info(PlayerInfo *i)
 {
     memset(i, 0, sizeof *i);
     mutex_lock(P.m);
-    i->state = P.state; memcpy(i->msg, P.msg, sizeof i->msg);
+    i->state = P.state; i->refused = P.refused; i->passing = P.passing; memcpy(i->msg, P.msg, sizeof i->msg);
     i->dur = P.dur; i->paused = P.paused; i->seekable = P.seekable;
     i->pos = P.seek_req ? P.seek : P.state == PL_PLAYING || P.state == PL_BUFFERING ? position() - P.t0 : 0;
     if (P.state == PL_ENDED) i->pos = P.dur;

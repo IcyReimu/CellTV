@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <strings.h>
 #include <errno.h>
 #include <ctype.h>
@@ -48,7 +49,7 @@ int net_insecure;
 
 struct Http {
     /* the connection, which can outlive a request */
-    int fd, tls, verified, port, patience;       /* verified: the certificate was checked */
+    int fd, tls, verified, port, patience; uint32_t ip;       /* verified: the certificate was checked */
     char host[256];
     mbedtls_ssl_context ssl;
     /* the current request */
@@ -250,21 +251,58 @@ static void look_up_again(const char *host)
     mutex_unlock(g_lock);
 }
 
+void err_more(char *err, size_t esz, const char *fmt, ...)
+{
+    size_t n = strlen(err); va_list a;
+    if (n + 8 > esz) return;
+    if (n) err[n++] = '\n';
+    va_start(a, fmt); vsnprintf(err + n, esz - n, fmt, a); va_end(a);
+}
+/* The name of an error of a connection. The PS3 has the numbers of BSD. */
+static const char *why(int e)
+{
+#ifdef __PPU__
+    enum { REFUSED = 61, RESET = 54, NO_NET = 51, NO_HOST = 65, LATE = 60 };
+#else
+    enum { REFUSED = ECONNREFUSED, RESET = ECONNRESET, NO_NET = ENETUNREACH, NO_HOST = EHOSTUNREACH, LATE = ETIMEDOUT };
+#endif
+    return e == REFUSED ? "connection refused, nothing listens on this port" : e == RESET ? "connection reset by the server" : e == NO_NET ? "no way to this network" :
+           e == NO_HOST ? "no way to this server" : e == LATE ? "timed out" : "connection failed";
+}
+static const char *where(const Http *h, char *o, size_t n)
+{
+    const unsigned char *b = (const unsigned char *)&h->ip;
+    snprintf(o, n, "%d.%d.%d.%d, port %d", b[0], b[1], b[2], b[3], h->port); return o;
+}
+static const char *reason(int code)
+{
+    static const struct { short code; const char *name; } r[] = { { 400, "Bad Request" }, { 401, "Unauthorized" }, { 402, "Payment Required" }, { 403, "Forbidden" },
+        { 404, "Not Found" }, { 406, "Not Acceptable" }, { 410, "Gone" }, { 429, "Too Many Requests" }, { 451, "Unavailable For Legal Reasons" }, { 500, "Internal Server Error" },
+        { 502, "Bad Gateway" }, { 503, "Service Unavailable" }, { 504, "Gateway Timeout" }, { 520, "Unknown Error" }, { 521, "Web Server Is Down" },
+        { 522, "Connection Timed Out" }, { 523, "Origin Is Unreachable" }, { 524, "A Timeout Occurred" }, { 525, "SSL Handshake Failed" } };
+    int i;
+    for (i = 0; i < (int)(sizeof r / sizeof *r); i++) if (r[i].code == code) return r[i].name;
+    return "";
+}
+
 static int tcp_connect(Http *h, char *err, size_t esz)
 {
     struct sockaddr_in sa;
-    int on = 1, e = 0, r, buf = 256 * 1024;
+    int on = 1, e = 0, r, buf = 256 * 1024; char at[40];
     uint32_t ip;
     socklen_t el = sizeof e;
 
-    if (look_up(h->host, &ip)) { snprintf(err, esz, "Server \"%.80s\" not found. Check the address and your connection.", h->host); return -1; }
+    if (look_up(h->host, &ip)) {
+        snprintf(err, esz, "Server \"%.80s\" not found. Check the address and your connection.", h->host);
+        plat_about(ABOUT_DNS, at, sizeof at); err_more(err, esz, at[0] ? "The DNS server %s knows no address for this name." : "DNS: no address for this name.", at); return -1;
+    }
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
     sa.sin_port = htons(h->port);
-    memcpy(&sa.sin_addr, &ip, 4);
+    memcpy(&sa.sin_addr, &ip, 4); h->ip = ip;
 
     h->fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (h->fd < 0) { snprintf(err, esz, "The PS3 is not connected to a network."); h->fd = -1; return -1; }
+    if (h->fd < 0) { snprintf(err, esz, "The PS3 is not connected to a network."); err_more(err, esz, "socket: error %d", errno); h->fd = -1; return -1; }
 #ifdef __PPU__
     setsockopt(h->fd, SOL_SOCKET, SO_NBIO, &on, sizeof on);
 #else
@@ -279,15 +317,16 @@ static int tcp_connect(Http *h, char *err, size_t esz)
         h->patience = h->flags & HTTP_QUICK ? QUICK_CONNECT : PATIENCE;
         r = wait_io(h, 1);
         h->patience = h->flags & HTTP_QUICK ? QUICK_ANSWER : PATIENCE;
-        if (r == -2) { look_up_again(h->host); snprintf(err, esz, "\"%.80s\" did not answer in time.", h->host); return -1; }
+        if (r == -2) { look_up_again(h->host); snprintf(err, esz, "\"%.80s\" did not answer in time.", h->host); err_more(err, esz, "TCP: no answer from %s in %d s.", where(h, at, sizeof at), h->flags & HTTP_QUICK ? QUICK_CONNECT / 1000000 : PATIENCE / 1000000); return -1; }
         if (r) goto refused;
         getsockopt(h->fd, SOL_SOCKET, SO_ERROR, &e, &el);
         if (e) goto refused;
     }
     return 0;
 refused:
+    if (!e) e = errno;
     look_up_again(h->host);
-    snprintf(err, esz, "Could not connect to \"%.80s\".", h->host);
+    snprintf(err, esz, "Could not connect to \"%.80s\".", h->host); err_more(err, esz, "TCP: %s (error %d), %s.", why(e), e, where(h, at, sizeof at));
     return -1;
 }
 
@@ -328,7 +367,7 @@ static void session_keep(Http *h)
  * earlier session (plain), in case the server did not like that. */
 static int tls_connect(Http *h, int plain, char *err, size_t esz)
 {
-    int r;
+    int r; char at[40];
     if (!tls_ready()) { snprintf(err, esz, "Secure connections (https) are not available on this console."); return -1; }
     mbedtls_ssl_init(&h->ssl);
     h->tls = 1; h->verified = (h->flags & HTTP_STRICT) || !net_insecure;
@@ -344,10 +383,12 @@ static int tls_connect(Http *h, int plain, char *err, size_t esz)
                 snprintf(err, esz, "The certificate of \"%.80s\" looks out of date. Check the date and time on your PS3.", h->host);
             else if (r == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED)
                 snprintf(err, esz, "The certificate of \"%.80s\" is not trusted.", h->host);
-            else { snprintf(err, esz, "Secure connection to \"%.80s\" failed (-0x%x).", h->host, -r); return -2; }
+            else { snprintf(err, esz, "The secure connection to \"%.80s\" failed.", h->host); err_more(err, esz, "TLS: error -0x%x, %s.", -r, where(h, at, sizeof at)); return -2; }
+            err_more(err, esz, "TLS: %s%s%sflags 0x%x", f & MBEDTLS_X509_BADCERT_EXPIRED ? "expired, " : f & MBEDTLS_X509_BADCERT_FUTURE ? "not valid yet, " : "",
+                f & MBEDTLS_X509_BADCERT_CN_MISMATCH ? "made for another name, " : "", f & MBEDTLS_X509_BADCERT_NOT_TRUSTED ? "signed by someone unknown, " : "", (unsigned)f);
             return -1;
         }
-        if (wait_io(h, r == MBEDTLS_ERR_SSL_WANT_WRITE)) { snprintf(err, esz, "\"%.80s\" did not answer in time.", h->host); return -1; }
+        if (wait_io(h, r == MBEDTLS_ERR_SSL_WANT_WRITE)) { snprintf(err, esz, "\"%.80s\" did not answer in time.", h->host); err_more(err, esz, "TLS: the handshake with %s was not finished.", where(h, at, sizeof at)); return -1; }
     }
     session_keep(h);
     return 0;
@@ -528,36 +569,37 @@ static void finish(Http *h)
 Http *http_open(const char *url0, const char *headers, int64_t off, int64_t end, int flags,
                 volatile int *abort_flag, int *status, char *err, size_t esz)
 {
-    char *url = malloc(4096), *req = malloc(16384), *line = malloc(8192), *next = malloc(4096);
+    enum { REQ = 2 * URL_SIZE + 8192, LINE = URL_SIZE + 256 };
+    char *url = malloc(URL_SIZE), *req = malloc(REQ), *line = malloc(LINE), *next = malloc(URL_SIZE);
     Http *h = NULL;
     int hop;
     if (status) *status = 0;
     if (!url || !req || !line || !next) { snprintf(err, esz, "Out of memory."); goto fail; }
-    snprintf(url, 4096, "%s", url0);
+    snprintf(url, URL_SIZE, "%s", url0);
     err[0] = 0;
     for (hop = 0; hop < 10; hop++) {
         Url u;
         size_t n;
         int64_t clen;
-        int code, ranges, gz, close_after, reused, fresh, second, age; int64_t asked;
+        int code, ranges, gz, close_after, reused, fresh, second, age; int64_t asked; char at[40], server[25];
         if (parse_url(url, &u)) { snprintf(err, esz, "This is not a valid web address."); goto fail; }
         if ((flags & HTTP_STRICT) && !u.tls) { snprintf(err, esz, "The server tried to switch to an insecure connection."); goto fail; }
 
         n = sprintf(req, "GET ");
-        n += put_path(req + n, 8000, u.path);
-        n += snprintf(req + n, 16384 - n, " HTTP/1.1\r\nHost: %s", u.host);
-        if (u.port != (u.tls ? 443 : 80)) n += snprintf(req + n, 16384 - n, ":%d", u.port);
-        n += snprintf(req + n, 16384 - n, "\r\nConnection: %s\r\nAccept-Encoding: identity\r\n", flags & HTTP_KEEP ? "keep-alive" : "close");
-        if (!has_header(headers, "Accept")) n += snprintf(req + n, 16384 - n, "Accept: */*\r\n");
-        if (!has_header(headers, "User-Agent")) n += snprintf(req + n, 16384 - n, "User-Agent: " USER_AGENT "\r\n");
-        if (u.auth[0]) n += snprintf(req + n, 16384 - n, "Authorization: Basic %s\r\n", u.auth);
+        n += put_path(req + n, 2 * URL_SIZE, u.path);
+        n += snprintf(req + n, REQ - n, " HTTP/1.1\r\nHost: %s", u.host);
+        if (u.port != (u.tls ? 443 : 80)) n += snprintf(req + n, REQ - n, ":%d", u.port);
+        n += snprintf(req + n, REQ - n, "\r\nConnection: %s\r\nAccept-Encoding: identity\r\n", flags & HTTP_KEEP ? "keep-alive" : "close");
+        if (!has_header(headers, "Accept")) n += snprintf(req + n, REQ - n, "Accept: */*\r\n");
+        if (!has_header(headers, "User-Agent")) n += snprintf(req + n, REQ - n, "User-Agent: " USER_AGENT "\r\n");
+        if (u.auth[0]) n += snprintf(req + n, REQ - n, "Authorization: Basic %s\r\n", u.auth);
         if (off > 0 || end > 0) {
-            n += snprintf(req + n, 16384 - n, "Range: bytes=%lld-", (long long)off);
-            if (end > 0) n += snprintf(req + n, 16384 - n, "%lld", (long long)end - 1);
-            n += snprintf(req + n, 16384 - n, "\r\n");
+            n += snprintf(req + n, REQ - n, "Range: bytes=%lld-", (long long)off);
+            if (end > 0) n += snprintf(req + n, REQ - n, "%lld", (long long)end - 1);
+            n += snprintf(req + n, REQ - n, "\r\n");
         }
-        if (headers && strlen(headers) < 4000) n += snprintf(req + n, 16384 - n, "%s", headers);
-        n += snprintf(req + n, 16384 - n, "\r\n");
+        if (headers && strlen(headers) < 4000) n += snprintf(req + n, REQ - n, "%s", headers);
+        n += snprintf(req + n, REQ - n, "\r\n");
 
         fresh = second = 0;
 again:
@@ -578,59 +620,65 @@ again:
             if (c) { if (status) *status = -1; goto fail; }
         }
 
-        if (raw_write(h, req, n) || read_line(h, line, 8192) < 0) {
+        if (raw_write(h, req, n) || read_line(h, line, LINE) < 0) {
             /* a waiting connection can be closed by the server at the very moment it is used again;
              * but if there was a long silence, for an icon, that is an answer too */
             if (reused && !aborted(h) && !((flags & HTTP_QUICK) && now_us() - asked >= QUICK_ANSWER)) { hang_up(h); h = NULL; fresh = 1; goto again; }
             snprintf(err, esz, "\"%.80s\" did not answer.", u.host);
+            if (now_us() - asked < 2000000) err_more(err, esz, "HTTP: %s closed the connection without an answer.", where(h, at, sizeof at));
+            else err_more(err, esz, "HTTP: connected to %s, but no answer to the request in %d s.", where(h, at, sizeof at), (int)((now_us() - asked) / 1000000));
             goto fail;
         }
         for (;;) {
             char *sp = strchr(line, ' ');
             code = sp ? atoi(sp + 1) : 0;
             close_after = strncmp(line, "HTTP/1.1", 8) != 0;
-            clen = -1; ranges = gz = 0; next[0] = 0; h->chunked = 0; h->size = 0;
+            clen = -1; ranges = gz = 0; server[0] = 0; next[0] = 0; h->chunked = 0; h->size = 0;
             for (;;) {
                 char *v;
-                int l = read_line(h, line, 8192);
-                if (l < 0) { snprintf(err, esz, "\"%.80s\" sent an incomplete answer.", u.host); goto fail; }
+                int l = read_line(h, line, LINE);
+                if (l < 0) { snprintf(err, esz, "\"%.80s\" sent an incomplete answer.", u.host); err_more(err, esz, "HTTP %d, then the connection ended within the headers.", code); goto fail; }
                 if (!l) break;
                 v = strchr(line, ':'); if (!v) continue;
                 *v++ = 0; while (*v == ' ') v++;
                 if (!strcasecmp(line, "Content-Length")) clen = strtoll(v, NULL, 10);
                 else if (!strcasecmp(line, "Transfer-Encoding")) h->chunked = strcasestr(v, "chunked") != NULL;
-                else if (!strcasecmp(line, "Location")) url_resolve(next, 4096, url, v);
+                else if (!strcasecmp(line, "Location")) url_resolve(next, URL_SIZE, url, v);
                 else if (!strcasecmp(line, "Accept-Ranges")) ranges = strcasestr(v, "bytes") != NULL;
                 else if (!strcasecmp(line, "Date")) { h->date = parse_date(v); h->dated = now_us(); }
+                else if (!strcasecmp(line, "Server")) { int i; for (i = 0; i < 24 && v[i] > ' ' && v[i] < 127; i++) server[i] = v[i]; server[i] = 0; }
                 else if (!strcasecmp(line, "Age")) age = atoi(v);
                 else if (!strcasecmp(line, "Content-Encoding")) gz = strcasestr(v, "gzip") != NULL;
                 else if (!strcasecmp(line, "Connection")) { if (strcasestr(v, "close")) close_after = 1; else if (strcasestr(v, "keep-alive")) close_after = 0; }
                 else if (!strcasecmp(line, "Content-Range")) { char *sl = strchr(v, '/'); ranges = 1; if (sl && isdigit((unsigned char)sl[1])) h->size = strtoll(sl + 1, NULL, 10); }
             }
             if (code < 100 || code >= 200) break;                /* otherwise the real answer follows */
-            if (read_line(h, line, 8192) < 0) { snprintf(err, esz, "\"%.80s\" did not answer.", u.host); goto fail; }
+            if (read_line(h, line, LINE) < 0) { snprintf(err, esz, "\"%.80s\" did not answer.", u.host); err_more(err, esz, "HTTP %d, and nothing after it.", code); goto fail; }
         }
         h->status = code; if (h->date) h->date += age * 1000000LL;
         h->remain = h->chunked ? -1 : code == 204 || code == 304 ? 0 : clen;
         h->keep = (flags & HTTP_KEEP) && !close_after && (h->chunked || h->remain >= 0);
         if (code >= 300 && code < 400 && next[0]) {
             finish(h); http_close(h); h = NULL;
-            snprintf(url, 4096, "%s", next);
+            snprintf(url, URL_SIZE, "%s", next);
             continue;
         }
         if (code < 200 || code >= 300) {
             if (status) *status = code;
-            if (code == 401 || code == 403) snprintf(err, esz, "The server refused access (error %d). Check your login and how many devices are connected. Some channels only work in their own country.", code);
-            else if (code == 404) snprintf(err, esz, "The server has nothing at this address (error 404).");
-            else if (code == 884) snprintf(err, esz, "Your provider does not allow this download (error 884). Try \"Log in with Xtream Codes\" instead.");
-            else if (code >= 500 && code < 600) snprintf(err, esz, "The server has a problem (error %d). Try again later.", code);
-            else snprintf(err, esz, "The server refused (error %d).", code);
+            if (code == 401 || code == 403) snprintf(err, esz, "The server refused access. Check your login and how many devices are connected. Some channels only work in their own country.");
+            else if (code == 404) snprintf(err, esz, "The server has nothing at this address. The channel may have moved or ended.");
+            else if (code == 429) snprintf(err, esz, "The server gets too many requests from you. Wait a minute and try again.");
+            else if (code == 451) snprintf(err, esz, "The server may not send this for legal reasons, often because of the country you are in.");
+            else if (code == 884) snprintf(err, esz, "Your provider does not allow this download. Try \"Log in with Xtream Codes\" instead.");
+            else if (code >= 500 && code < 600) snprintf(err, esz, "The server has a problem. Try again later.");
+            else snprintf(err, esz, "The server refused.");
+            err_more(err, esz, "HTTP %d%s%s from %.80s%s%s%s%s", code, reason(code)[0] ? " " : "", reason(code), u.host, server[0] ? " (" : "", server, server[0] ? ")" : "", hop ? ", after being forwarded" : "");
             finish(h);
             goto fail;
         }
         if (status) *status = code;
-        if (off > 0 && code != 206) { snprintf(err, esz, "This server cannot skip within a file."); goto fail; }
-        if (gz) { snprintf(err, esz, "The server sent compressed data, which is not supported."); goto fail; }
+        if (off > 0 && code != 206) { snprintf(err, esz, "This server cannot skip within a file."); err_more(err, esz, "HTTP %d instead of 206 from %.80s", code, u.host); goto fail; }
+        if (gz) { snprintf(err, esz, "The server sent compressed data, which is not supported."); err_more(err, esz, "Content-Encoding: gzip, although it was not asked for."); goto fail; }
         if (!h->size && clen > 0 && code == 200) h->size = clen;
         h->seekable = ranges && h->size > 0;
         h->url = url;
@@ -638,7 +686,7 @@ again:
         err[0] = 0;                                    /* from a first try */
         return h;
     }
-    snprintf(err, esz, "The server keeps redirecting.");
+    snprintf(err, esz, "The server keeps redirecting."); err_more(err, esz, "HTTP: forwarded 10 times without an end.");
 fail:
     http_close(h);
     free(url); free(req); free(line); free(next);

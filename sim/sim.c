@@ -145,7 +145,7 @@ static void method(int sc, u32 m, u32 v)
     /* 0x1d94, clear the surface: left out, because it had no effect in RPCS3 either */
     else if (sc == 6 && m == 0x40c) {
         u32 *D = regs[3]; u32 dp = D[0x304 >> 2] >> 16, off = D[0x30c >> 2], x, y, ox = R[0x310 >> 2] & 0xffff, oy = R[0x310 >> 2] >> 16, ow = R[0x314 >> 2] & 0xffff, oh = R[0x314 >> 2] >> 16, sp = R[0x404 >> 2] & 0xffff; double dx = (s32)R[0x318 >> 2] / 1048576.0, dy = (s32)R[0x31c >> 2] / 1048576.0;
-        u64 s = io2ea(R[0x408 >> 2]); u32 iw = R[0x400 >> 2] & 0xffff, ih = R[0x400 >> 2] >> 16;
+        u64 s = R[0x184 >> 2] == 0xFEED0000 ? local + R[0x408 >> 2] : io2ea(R[0x408 >> 2]); u32 iw = R[0x400 >> 2] & 0xffff, ih = R[0x400 >> 2] >> 16;
         if (!s) return;
         for (y = 0; y < oh && oy + y < disph; y++) for (x = 0; x < ow && ox + x < dispw; x++) { u32 sx = x * dx, sy = y * dy; if (sx >= iw) sx = iw - 1; if (sy >= ih) sy = ih - 1; ((u32 *)P(local + off + (oy + y) * dp))[ox + x] = ((u32 *)P(s + sy * sp))[sx]; }
     }

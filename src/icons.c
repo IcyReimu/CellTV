@@ -8,7 +8,8 @@
  * Providers list thousands of icons, often big pictures on slow servers, so they are never fetched as a
  * whole. The screen says which rows it shows (icons_view), and only those are looked for: in memory, then
  * in one file on the hard drive, and only once the list stands still, on the network. Each icon is shrunk
- * to a small tile once, and that tile is all that is kept. While something plays, nothing is downloaded.
+ * to a small tile once, and that tile is all that is kept. While something plays, nothing is downloaded, and beside
+ * the mini player only one at a time.
  *
  * One thread reads and writes the file, so that saved icons never wait behind a slow server, and three
  * download, so that one slow server does not hold up the rest. */
@@ -49,7 +50,7 @@ static struct Icons {
     volatile int news;                 /* counts tiles that arrived for the screen */
     int got, loaded, none, kb;         /* for the log */
 } *I;
-static volatile int paused;            /* something plays */
+static volatile int paused;            /* something plays: see icons_pause */
 
 static uint64_t key_of(const char *s) { uint64_t h = 14695981039346656037ULL; while (*s) h = (h ^ (uint8_t)*s++) * 1099511628211ULL; return h ? h : 1; }
 
@@ -137,7 +138,7 @@ static uint64_t next_job(int me, char *url, int *rec)
         for (j = 0; j < THREADS && I->busy[j] != q; j++) ;
         if (j < THREADS) continue;                   /* another thread is at it */
         if (me == FILE_THREAD) { if (r >= 0) { k = q; *rec = r; } }
-        else if ((r < 0 || I->old[r]) && I->ready && !paused && now - I->moved > REST && I->skip[skip_at(q)].until <= now && !host_rests(I->url[i], now)) { k = q; strcpy(url, I->url[i]); I->asks[me] = host_of(url); }
+        else if ((r < 0 || I->old[r]) && I->ready && (!paused || (paused == 2 && me == NET1)) && now - I->moved > REST && I->skip[skip_at(q)].until <= now && !host_rests(I->url[i], now)) { k = q; strcpy(url, I->url[i]); I->asks[me] = host_of(url); }
     }
     if (k) { I->busy[me] = k; I->since[me] = now; I->stop[me] = 0; }
     mutex_unlock(I->m);
@@ -230,7 +231,7 @@ static void file_loop(void *arg)
     while (t && !I->quit) {
         int rec; uint64_t k;
         k = next_job(FILE_THREAD, NULL, &rec);
-        if (!k) { if (!save_one(t)) sleep_us(paused ? 60000 : 20000); continue; }
+        if (!k) { if (!save_one(t)) sleep_us(paused == 1 ? 60000 : 20000); continue; }
         if (read_tile(rec, k, t)) { keep(k, t->pix, 0); I->loaded++; }
         else { mutex_lock(I->m); if (I->saved[rec] == k) { I->saved[rec] = 0; map_all(); } mutex_unlock(I->m); }      /* damaged: fetch it again */
     }
@@ -282,7 +283,7 @@ static void net_loop(void *arg)
     int me = (int)(intptr_t)arg, cap = 0; uint8_t *buf = NULL; char url[ICON_URL]; uint32_t *pix = malloc(ICON_W * ICON_H * 4);
     while (pix && !I->quit) {
         uint64_t k = next_job(me, url, NULL); int n, ok = 0;
-        if (!k) { sleep_us(paused ? 100000 : 30000); continue; }
+        if (!k) { sleep_us(paused == 1 ? 100000 : 30000); continue; }
         n = fetch(me, url, &buf, &cap);
         if (n > 0 && !I->stop[me]) { mutex_lock(I->shrink); ok = shrink_icon(I->shr, buf, n, pix, &I->stop[me]); mutex_unlock(I->shrink); }
         if (I->stop[me]) continue;
@@ -328,11 +329,11 @@ void icons_view(const char *const *url, int n, int nvis, IconView *out)
     mutex_unlock(I->m);
 }
 
-void icons_pause(int on)
+void icons_pause(int how)
 {
     if (I) mutex_lock(I->m);
-    paused = on;
-    if (I) { if (on) stop_downloads(); mutex_unlock(I->m); }
+    paused = how;
+    if (I) { if (how == 1) stop_downloads(); mutex_unlock(I->m); }
 }
 
 void icons_refresh(void)

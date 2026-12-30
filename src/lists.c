@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <strings.h>
 #include <ctype.h>
 #include "celltv.h"
@@ -74,6 +75,15 @@ static int cat_group(Catalog *c, const char *name, const char *id)
 
 const char *item_id(const Item *it) { return it->name + strlen(it->name) + 1; }
 static const char *item_addr(const Item *it) { const char *id = item_id(it); return id + strlen(id) + 1; }
+static size_t item_size(const Item *it) { const char *a = item_addr(it); return a + strlen(a) + 1 - it->name; }
+int item_same(const Item *a, const Item *b) { size_t n; return a->key == b->key && (n = item_size(a)) == item_size(b) && !memcmp(a->name, b->name, n); }
+void item_keep(Item *to, const Item *it)
+{
+    size_t n = item_size(it), k = it->icon ? strlen(it->icon) + 1 : 0; char *p = malloc(n + k), *old = (char *)to->name;
+    if (!p) p = calloc(1, 3), n = 3, k = 0; else { memcpy(p, it->name, n); memcpy(p + n, it->icon ? it->icon : "", k); }
+    *to = *it; to->name = p; to->icon = k ? p + n : NULL;
+    free(old);
+}
 
 static void cat_add(Catalog *c, const char *name, const char *id, const char *addr, const char *icon, int group, int number)
 {
@@ -236,13 +246,13 @@ int load_m3u(Catalog *c, const Source *s, int icons, volatile int *ab, volatile 
 {
     char *buf = malloc(PIECE), url[1024], hdr[1024];
     M3u *m = calloc(1, sizeof *m);
-    int r = -1, first = 1;
+    int r = -1, first = 1; long got = 0;
     Http *h = NULL; FILE *f = NULL;
     *status = 0;
     if (!buf || !m) { snprintf(err, esz, "Out of memory."); goto out; }
     if (s->url[0] == '/') {
         f = fopen(s->url, "rb");
-        if (!f) { snprintf(err, esz, "Cannot open %.150s", s->url); goto out; }
+        if (!f) { snprintf(err, esz, "Cannot open %.150s", s->url); err_more(err, esz, "fopen: error %d", errno); goto out; }
     } else {
         url_split_headers(s->url, url, sizeof url, hdr, sizeof hdr);
         h = http_open(url, hdr, 0, 0, 0, ab, status, err, esz);
@@ -251,14 +261,14 @@ int load_m3u(Catalog *c, const Source *s, int icons, volatile int *ab, volatile 
     m->cat = c; m->icons = icons;
     while ((r = f ? (int)fread(buf, 1, PIECE, f) : http_read(h, buf, PIECE)) > 0 && !*ab) {
         if (first && (unsigned char)buf[0] == 0x1f && r > 1 && (unsigned char)buf[1] == 0x8b) { snprintf(err, esz, "This playlist is a .gz file. Unpack it first."); r = -1; goto out; }
-        first = 0;
+        first = 0; got += r;
         m3u_feed(m, buf, r);
         *prog = c->nitems;
     }
     m3u_line(m, m->line, m->len);
     if (*ab) { snprintf(err, esz, "Cancelled."); r = -1; }
-    else if (r < 0 && !c->nitems) snprintf(err, esz, "The connection was lost while loading.");
-    else if (!c->nitems) { snprintf(err, esz, "No channels found. Is this address an M3U playlist?"); r = -1; }
+    else if (r < 0 && !c->nitems) { snprintf(err, esz, "The connection was lost while loading."); err_more(err, esz, "It ended after %ld kB.", got / 1024); }
+    else if (!c->nitems) { snprintf(err, esz, "No channels found. Is this address an M3U playlist?"); err_more(err, esz, "%ld bytes arrived, without a line that begins with #EXTINF.", got); r = -1; }
     else { r = 0; cat_done(c, icons); }
 out:
     if (f) fclose(f);
@@ -372,19 +382,19 @@ static int stream(const Source *s, const char *extra, JsonObjCb cb, void *ctx, c
 
 int xtream_login(const Source *s, char *info, size_t isz, volatile int *ab, char *err, size_t esz)
 {
-    static const JsonKey key[] = { JSON_KEY("auth"), JSON_KEY("status"), JSON_KEY("exp_date") };
-    size_t n; char *b, st[64]; JsonVal u, v[3];
+    static const JsonKey key[] = { JSON_KEY("auth"), JSON_KEY("status"), JSON_KEY("exp_date"), JSON_KEY("max_connections") };
+    size_t n; char *b, st[64]; JsonVal u, v[4];
     Http *h = api(s, "", ab, err, esz);
     int r = -1;
     if (!h) return -1;
     b = slurp(h, &n, 4 * 1024 * 1024); http_close(h);
     if (!b) { snprintf(err, esz, "Out of memory."); return -1; }
     u = json_get(b, n, "user_info");
-    json_pick(u.p, u.n, key, v, 3);
-    if (!u.p) snprintf(err, esz, "This server did not return account information. Check the address.");
-    else if (json_num(v[0], 1) == 0) snprintf(err, esz, "Username or password rejected by the server.");
-    else if (json_text(v[1], st, sizeof st) && st[0] && strcasecmp(st, "Active")) snprintf(err, esz, "This account is %s.", st);
-    else { json_text(v[2], info, isz); r = 0; }
+    json_pick(u.p, u.n, key, v, 4);
+    if (!u.p) { snprintf(err, esz, "This server did not return account information. Check the address."); err_more(err, esz, "player_api.php sent %u bytes without user_info.", (unsigned)n); }
+    else if (json_num(v[0], 1) == 0) { snprintf(err, esz, "Username or password rejected by the server."); err_more(err, esz, "player_api.php says auth: 0"); }
+    else if (json_text(v[1], st, sizeof st) && st[0] && strcasecmp(st, "Active")) { snprintf(err, esz, "This account is %s.", st); err_more(err, esz, "player_api.php says auth: 1, status: %s", st); }
+    else { snprintf(info, isz, "%ld %ld", json_num(v[2], 0), json_num(v[3], 0)); r = 0; }
     free(b);
     return r;
 }
