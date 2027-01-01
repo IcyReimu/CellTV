@@ -21,6 +21,7 @@
 #define RING      (RATE * 2)              /* two seconds of sound */
 #define QMAX      (10 * 1024 * 1024)
 #define QHARD     (20 * 1024 * 1024)
+#define SPARE     (2048 * 1024)            /* of one other version of the sound */
 #define JUMP      5000000LL
 #define NOPTS     AV_NOPTS_VALUE
 
@@ -36,7 +37,7 @@ static struct {
     volatile int abort;                   /* ends the current session */
     volatile int quit, gone;              /* the program ends; the session thread has ended */
     /* session */
-    int active, state; char msg[256];
+    int active, state; char msg[ERR_SIZE];
     int has_a, has_v, eof, serial, seekable;
     volatile int threads_stop;
     int adone, vdone;
@@ -57,6 +58,9 @@ static struct {
     int64_t delay;                        /* of the sound against the pictures */
     /* pictures */
     Frame f[NFRAMES]; Frame *cur, *prev;
+    /* the sound: all versions of it, and the one that is played. apart: each has a list of its own, so that another one
+     * means to open the channel again. pick: chosen by the user for what is playing now, or -1 */
+    SoundTrack snd[SOUNDS_MAX]; int snd_stream[SOUNDS_MAX], nsnd, snd_on, snd_apart, snd_pick, snd_req; Queue spare[SOUNDS_MAX]; char snd_lang[16], pick_lang[16];
     int64_t last_shown; int shown, dropped, late, refused, passing, pictured, nopic;
     /* pictured: 1 = the playlist promises a picture, 2 = it does not say. nopic: opened again so often because it was missing */
     int64_t fps_t; int fps_n; float fps;
@@ -125,6 +129,13 @@ static Pkt *q_put(Queue *q, AVPacket *p, int64_t pts, int64_t dts, int serial)
     if (pts != NOPTS) q->last = pts;
     return k;
 }
+/* forgets what is over */
+static void q_drop(Queue *q, int64_t before)
+{
+    Pkt *k;
+    while ((k = q->head) && ((k->pts != NOPTS && k->pts < before) || q->bytes > SPARE)) { q->head = k->next; if (!q->head) q->tail = NULL; q->bytes -= k->p->size + 200; q->count--; pkt_free(k); }
+}
+static void spare_clear(void) { int i; for (i = 0; i < SOUNDS_MAX; i++) q_clear(&P.spare[i]); }
 static Pkt *q_get(Queue *q)
 {
     Pkt *k;
@@ -542,6 +553,22 @@ static int attr(const char *l, const char *name, char *out, size_t osz)
 /* a playlist with one picture and its sound: address of the sound, data rate, address of the picture */
 #define TWO_STREAMS "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",DEFAULT=YES,URI=\"%s\"\n#EXT-X-STREAM-INF:BANDWIDTH=%ld,AUDIO=\"a\"\n%s\n"
 
+/* Which of the n versions of the sound to play: the one that was chosen, otherwise one in the preferred language, and a
+ * commentary only if there is nothing else. */
+static int pick_sound(int n, int standard)
+{
+    int i, best = -1;
+    if (P.snd_pick >= 0 && P.snd_pick < n && !strcmp(P.snd[P.snd_pick].lang, P.pick_lang)) return P.snd_pick;
+    for (i = 0; i < n && P.snd_lang[0]; i++) if (subs_same_language(P.snd_lang, P.snd[i].lang) && (best < 0 || (P.snd[best].other && !P.snd[i].other))) best = i;
+    return best >= 0 ? best : standard;
+}
+static void sound_form(char *o, size_t n, const AVCodecParameters *c)
+{
+    const char *name = c->codec_id == AV_CODEC_ID_AC3 ? "Dolby Digital" : c->codec_id == AV_CODEC_ID_EAC3 ? "Dolby Digital Plus" : c->codec_id == AV_CODEC_ID_AAC || c->codec_id == AV_CODEC_ID_AAC_LATM ? "AAC" :
+                       c->codec_id == AV_CODEC_ID_MP3 ? "MP3" : c->codec_id == AV_CODEC_ID_MP2 ? "MP2" : avcodec_get_name(c->codec_id);
+    snprintf(o, n, "%s%s", name, c->channels == 1 ? ", mono" : c->channels == 2 ? ", stereo" : c->channels == 6 ? ", 5.1" : c->channels == 8 ? ", 7.1" : "");
+}
+
 /* A playlist (t, which is changed) often offers several versions of a channel, some with the sound as a stream
  * of its own. FFmpeg would open them all, which is slow and can exceed the account's connection limit. Puts the
  * address of the best one that the PS3 can play into url. If its sound is separate, returns a small playlist
@@ -566,15 +593,20 @@ static char *best_version(char *t, const char *base, char *url)
         }
     }
     if (best[0]) {
-        char *sound = NULL; int standard = -1;
+        char *sound[SOUNDS_MAX]; int standard = 0, ns = 0, apart = 0;
         if (copy && group[0]) for (l = strtok_r(copy, "\r\n", &save); l; l = strtok_r(NULL, "\r\n", &save)) {
-            int n;
-            if (strncmp(l, "#EXT-X-MEDIA:", 13) || !attr(l, "TYPE", v, sizeof v) || strcmp(v, "AUDIO") || !attr(l, "GROUP-ID", v, sizeof v) || strcmp(v, group)) continue;
-            n = attr(l, "DEFAULT", v, sizeof v) && !strcmp(v, "YES");
-            if (n > standard) { standard = n; sound = l; }
+            SoundTrack *k = &P.snd[ns];
+            if (ns == SOUNDS_MAX || strncmp(l, "#EXT-X-MEDIA:", 13) || !attr(l, "TYPE", v, sizeof v) || strcmp(v, "AUDIO") || !attr(l, "GROUP-ID", v, sizeof v) || strcmp(v, group)) continue;
+            if (attr(l, "DEFAULT", v, sizeof v) && !strcmp(v, "YES")) standard = ns;
+            mutex_lock(P.m);
+            memset(k, 0, sizeof *k); attr(l, "LANGUAGE", k->lang, sizeof k->lang); attr(l, "NAME", k->title, sizeof k->title);
+            k->other = attr(l, "CHARACTERISTICS", v, sizeof v) && strstr(v, "describes-video");
+            mutex_unlock(P.m);
+            apart |= attr(l, "URI", v, sizeof v); sound[ns++] = l;
         }
+        mutex_lock(P.m); P.nsnd = ns; P.snd_on = standard = pick_sound(ns, standard); P.snd_apart = apart; mutex_unlock(P.m);
         /* without an address of its own, the sound is in the same stream as the picture */
-        if (sound && attr(sound, "URI", v, sizeof v) && (out = malloc(2 * ADDR + 256))) {
+        if (ns && attr(sound[standard], "URI", v, sizeof v) && (out = malloc(2 * ADDR + 256))) {
             char a[ADDR];
             url_resolve(a, sizeof a, base, v); P.pictured = 1;
             snprintf(out, 2 * ADDR + 256, TWO_STREAMS, a, most + 1, best);
@@ -744,7 +776,7 @@ static AVFormatContext *open_input(const char *address, char *err, size_t esz)
     if (!url) { snprintf(err, esz, "Out of memory."); return NULL; }
     snprintf(url, ADDR, "%s", address); err[0] = 0;
     dash_close(P.dash); P.dash = NULL;                       /* of the connection before */
-    P.passing = P.pictured = 0;
+    P.passing = P.pictured = P.snd_apart = 0;
     if (look_ahead(url, &text, err, esz) || P.abort || !(f = avformat_alloc_context())) goto out;
     f->interrupt_callback.callback = interrupted;
     f->probesize = P.live ? 2000000 : 5000000;
@@ -790,7 +822,7 @@ static int sub_kind(int codec)
 
 static int choose(AVFormatContext *f, int *vi, int *ai, char *verr, size_t vsz)
 {
-    int i; long best = -1;
+    int i, n = 0; long best = -1;
     *vi = *ai = -1; verr[0] = 0;
     for (i = 0; i < (int)f->nb_streams; i++) {
         AVCodecParameters *c = f->streams[i]->codecpar;
@@ -802,9 +834,21 @@ static int choose(AVFormatContext *f, int *vi, int *ai, char *verr, size_t vsz)
             else if (c->codec_id == AV_CODEC_ID_H264 && c->profile > 0 && (c->profile & 0xff) >= FF_PROFILE_H264_HIGH_10)
                 snprintf(verr, vsz, "This video uses 10-bit colour, which the PS3 cannot decode.");
             else if ((long)c->width * c->height > best) { best = (long)c->width * c->height; *vi = i; }
-        } else if (c->codec_type == AVMEDIA_TYPE_AUDIO && *ai < 0 && avcodec_find_decoder(c->codec_id)) *ai = i;
+        } else if (c->codec_type == AVMEDIA_TYPE_AUDIO && avcodec_find_decoder(c->codec_id)) {
+            const AVDictionaryEntry *l = av_dict_get(f->streams[i]->metadata, "language", NULL, 0), *t = av_dict_get(f->streams[i]->metadata, "title", NULL, 0); SoundTrack k;
+            if (*ai < 0) *ai = i;
+            else if (!c->sample_rate) continue;    /* announced, but nothing comes */
+            if (P.snd_apart || n == SOUNDS_MAX) continue;
+            snprintf(k.lang, sizeof k.lang, "%.*s", l ? (int)strcspn(l->value, ",") : 0, l ? l->value : ""); snprintf(k.title, sizeof k.title, "%s", t ? t->value : "");
+            sound_form(k.form, sizeof k.form, c);
+            k.other = (f->streams[i]->disposition & (AV_DISPOSITION_COMMENT | AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_DESCRIPTIONS)) != 0;
+            mutex_lock(P.m); P.snd[n] = k; P.snd_stream[n++] = i; mutex_unlock(P.m);
+        }
     }
+    if (!P.snd_apart) { mutex_lock(P.m); P.nsnd = n; P.snd_on = pick_sound(n, 0); if (n) *ai = P.snd_stream[P.snd_on]; mutex_unlock(P.m); }
     for (i = 0; i < (int)f->nb_streams; i++) if (i != *vi && i != *ai) f->streams[i]->discard = AVDISCARD_ALL;
+    /* The other versions of a channel's sound are loaded too, so that a change needs no waiting. A file can go back for them. */
+    if (P.live && !P.snd_apart) for (i = 0; i < n; i++) f->streams[P.snd_stream[i]]->discard = AVDISCARD_DEFAULT;
     if (*vi < 0 && verr[0]) {
         for (i = 0; i < (int)f->nb_streams; i++) { AVCodecParameters *c = f->streams[i]->codecpar; if (c->codec_type == AVMEDIA_TYPE_VIDEO) { char size[24] = ""; if (c->width > 0) snprintf(size, sizeof size, " %dx%d", c->width, c->height); err_more(verr, vsz, "%s%s, profile %d, in %.40s", avcodec_get_name(c->codec_id), size, c->profile, f->iformat ? f->iformat->name : "?"); break; } }
         for (i = 0; i < (int)f->nb_streams; i++) if (f->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) snprintf(P.vinfo, sizeof P.vinfo, "%s", avcodec_get_name(f->streams[i]->codecpar->codec_id));
@@ -874,14 +918,18 @@ static int made_differs(const Made *m, const AVCodecParameters *c)
     return m->codec != c->codec_id || mp4 != was || (mp4 && (m->n != c->extradata_size || memcmp(m->extra, c->extradata, m->n)));
 }
 
+static void sound_info(const AVCodecParameters *c)
+{
+    if (!c->sample_rate) snprintf(P.ainfo, sizeof P.ainfo, "%s", avcodec_get_name(c->codec_id));
+    else snprintf(P.ainfo, sizeof P.ainfo, "%s %d Hz, %d ch", avcodec_get_name(c->codec_id), c->sample_rate, c->channels);
+}
 static int setup(AVFormatContext *f, int vi, int ai, char *err, size_t esz)
 {
     P.vinfo[0] = P.ainfo[0] = 0;
     if (ai >= 0) {
         AVCodecParameters *c = f->streams[ai]->codecpar;
         if (!(P.actx = sound_decoder(c))) ai = -1;
-        else if (!c->sample_rate) snprintf(P.ainfo, sizeof P.ainfo, "%s", avcodec_get_name(c->codec_id));
-        else snprintf(P.ainfo, sizeof P.ainfo, "%s %d Hz, %d ch", avcodec_get_name(c->codec_id), c->sample_rate, c->channels);
+        else sound_info(c);
     }
     if (vi >= 0) {
         AVCodecParameters *c = f->streams[vi]->codecpar;
@@ -952,6 +1000,30 @@ static int run_session(char *url)
             P.sub_req = 0;
             for (i = 0; i < P.nsub; i++) f->streams[P.sub_stream[i]]->discard = i == P.sub_on ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
         }
+        if (P.snd_req) {                           /* another version of the sound */
+            P.snd_req = 0;
+            if (P.snd_apart) { LOG("sound %d of %d, opening again", P.snd_on + 1, P.nsnd); again = 1; break; }
+            if (P.has_a && P.snd_on < P.nsnd && P.snd_stream[P.snd_on] != ai) {
+                int i, was = -1, now = P.snd_on; AVCodecContext *d = NULL; Queue q;
+                for (i = 0; i < P.nsnd; i++) if (P.snd_stream[i] == ai) was = i;
+                if (!P.live) f->streams[ai]->discard = AVDISCARD_ALL;
+                ai = P.snd_stream[now]; f->streams[ai]->discard = AVDISCARD_DEFAULT; sound_info(f->streams[ai]->codecpar);
+                astale = 1;                        /* it needs a decoder of its own */
+                if (was >= 0 && P.spare[now].count) d = sound_decoder(f->streams[ai]->codecpar);
+                if (d) {
+                    mutex_lock(P.m);
+                    q_drop(&P.spare[now], P.endpts);       /* what comes before is on its way to the loudspeakers already */
+                    if (!P.spare[now].count || P.spare[now].head->pts > P.endpts + 1000000) q_clear(&P.spare[now]);      /* not all of it is there: it begins after what is loaded */
+                    else {
+                        q = P.a; P.a = P.spare[now]; P.spare[was] = q; memset(&P.spare[now], 0, sizeof q);
+                        avcodec_free_context(&P.a.head->actx); P.a.head->actx = d; P.a.head->change = 1; d = NULL;
+                        astale = 0; made_for(&am, f->streams[ai]->codecpar);
+                    }
+                    mutex_unlock(P.m); avcodec_free_context(&d);
+                }
+                LOG("sound %d of %d: %s", P.snd_on + 1, P.nsnd, P.ainfo);
+            }
+        }
         if (P.seek_req) {
             int64_t to;
             mutex_lock(P.m); to = P.seek + P.t0; P.seek_req = 0; mutex_unlock(P.m);
@@ -972,10 +1044,12 @@ static int run_session(char *url)
         else r = av_read_frame(f, p);
         if (r >= 0) {
             AVStream *s = f->streams[p->stream_index]; int v = p->stream_index == vi && P.has_v, a = p->stream_index == ai && P.has_a;
-            AVPacket *o = v || a ? own_copy(p) : NULL;
+            int other_sound = -1; AVPacket *o;
             int64_t pts = p->pts == NOPTS ? NOPTS : av_rescale_q(p->pts, s->time_base, AV_TIME_BASE_Q);
             int64_t dts = p->dts == NOPTS ? NOPTS : av_rescale_q(p->dts, s->time_base, AV_TIME_BASE_Q);
             AVCodecContext *actx = NULL; AVBSFContext *bsf = NULL; int change = 0;
+            if (P.live && !v && !a && !P.snd_apart && P.nsnd > 1) for (other_sound = P.nsnd - 1; other_sound >= 0 && P.snd_stream[other_sound] != p->stream_index; ) other_sound--;
+            o = v || a || other_sound >= 0 ? own_copy(p) : NULL;
             good = now_us();
             if (v || a) { tries = 0; if (v || !P.has_v) other = 0; }
             /* the channel went on with another track than the one that is played */
@@ -1002,7 +1076,8 @@ static int run_session(char *url)
             if (o) {
                 Pkt *k;
                 mutex_lock(P.m);
-                if ((k = q_put(v ? &P.v : &P.a, o, pts, dts, P.serial))) { k->change = change; k->actx = actx; k->bsf = bsf; actx = NULL; bsf = NULL; }
+                if (other_sound >= 0) { q_drop(&P.spare[other_sound], clock_now()); q_put(&P.spare[other_sound], o, pts, dts, P.serial); }
+                else if ((k = q_put(v ? &P.v : &P.a, o, pts, dts, P.serial))) { k->change = change; k->actx = actx; k->bsf = bsf; actx = NULL; bsf = NULL; }
                 mutex_unlock(P.m);
                 avcodec_free_context(&actx); av_bsf_free(&bsf);
             }
@@ -1015,6 +1090,7 @@ static int run_session(char *url)
         /* live channels should never end: connect again, a few times */
 reopen:
         LOG("live stream dropped (%d), reconnecting", r);
+        mutex_lock(P.m); spare_clear(); mutex_unlock(P.m);
         avformat_close_input(&f);
         while (!P.abort && !f) {
             int w;
@@ -1046,7 +1122,7 @@ out:
     if (tv) thread_join(tv);
     mutex_lock(P.m);
     P.has_a = P.has_v = P.playing = P.nsub = P.sub_pics = 0; P.sub_on = -1;
-    q_clear(&P.a); q_clear(&P.v); P.rd = P.fill = 0;
+    q_clear(&P.a); q_clear(&P.v); spare_clear(); P.rd = P.fill = 0;
     { int i; for (i = 0; i < NFRAMES; i++) if (P.f[i].state != 3) P.f[i].state = 0; }
     mutex_unlock(P.m);
     subs_clear();
@@ -1067,9 +1143,9 @@ static void session_thread(void *arg)
         int go = 0;
         mutex_lock(P.m);
         if (P.pending || (again && !P.abort)) {
-            if (P.pending) { snprintf(spec, sizeof spec, "%s", P.spec); P.nopic = 0; }
+            if (P.pending) { snprintf(spec, sizeof spec, "%s", P.spec); P.nopic = 0; P.snd_pick = -1; P.nsnd = 0; }
             P.pending = 0; go = 1; P.abort = 0;
-            P.eof = P.adone = P.vdone = P.seek_req = P.seekable = P.playing = 0;
+            P.eof = P.adone = P.vdone = P.snd_req = P.seek_req = P.seekable = P.playing = 0;
             P.vinfo[0] = P.ainfo[0] = 0; P.pieces = 0;
             P.serial++; P.shown = P.dropped = P.late = P.refused = P.fps_n = 0; P.fps = 0; P.fps_t = now_us();
             P.state = PL_OPENING; P.t0 = P.dur = 0; P.endpts = P.wpts = 0;
@@ -1096,7 +1172,7 @@ static void quiet(void *a, int level, const char *f, va_list v)
 
 int player_init(void)
 {
-    P.m = mutex_new(); P.sub_on = -1; P.gain = 1; subs_init();
+    P.m = mutex_new(); P.sub_on = P.snd_pick = -1; P.gain = 1; subs_init();
     if (frames_alloc(P.f, NFRAMES)) return -1;
     av_log_set_callback(quiet);
     /* damaged data can ask for absurd amounts; the heap never gives memory back to the system */
@@ -1168,6 +1244,29 @@ void player_subs_choose(int i)
     }
     mutex_unlock(P.m);
 }
+int player_sounds(SoundTrack *t, int *chosen)
+{
+    int n;
+    mutex_lock(P.m);
+    n = P.active ? P.nsnd : 0; *chosen = P.snd_on;
+    if (t) memcpy(t, P.snd, n * sizeof *t);
+    mutex_unlock(P.m);
+    return n;
+}
+void player_sounds_choose(int i)
+{
+    mutex_lock(P.m);
+    if (i >= 0 && i < P.nsnd && i != P.snd_on) {
+        int64_t at = position() - P.t0;
+        P.snd_on = P.snd_pick = i; snprintf(P.pick_lang, sizeof P.pick_lang, "%s", P.snd[i].lang); P.snd_req = 1;
+        /* a file goes on from here with it */
+        if (at < 0) at = 0;
+        if (!P.live && P.snd_apart) P.start = at;
+        else if (P.seekable && !P.seek_req) { P.seek = at; P.seek_req = 1; }
+    }
+    mutex_unlock(P.m);
+}
+void player_sounds_language(const char *code) { mutex_lock(P.m); snprintf(P.snd_lang, sizeof P.snd_lang, "%s", code); mutex_unlock(P.m); }
 void player_subs_language(const char *code) { mutex_lock(P.m); snprintf(P.sub_lang, sizeof P.sub_lang, "%s", code); mutex_unlock(P.m); }
 int player_subs_text(const char **text)
 {

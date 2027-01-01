@@ -1,5 +1,18 @@
 # Changes
 
+## 0.8.5
+
+Happy New Year! This one brings audio tracks, the next episode by itself, and a button for the last channel.
+
+- **Audio tracks:** if a channel, film or episode has more than one, you can choose another language or a commentary with
+  the picture and sound controls, on R2. CellTV remembers the language.
+- **Next episode:** at the end of an episode the next one starts after ten seconds. Cross starts it at once, Circle goes
+  back to the list. Square skips to the next episode at any time. You can turn this off under Settings > Playback, which is
+  also where the mini player's setting is now.
+- **Last channel:** R1 or L1 goes back to the channel you watched before, and again to return. Up and Down still change the
+  channel.
+- **Fixed:** the technical part of a long error message could be cut off.
+
 ## 0.8.0
 
 A mini player that keeps the channel on while you use the menus.

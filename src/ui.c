@@ -212,8 +212,8 @@ void ui_round(int x, int y, int w, int h, int r, uint32_t c)
  * They are written into texts as the private characters I_CROSS and so on, so that they take part in
  * measuring, wrapping and shortening like any letter. Drawn from formulas, once per size. */
 #define ICON0 0xE000
-enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_UD, G_LR, G_SHAPE, G_WIDTH, G_HEIGHT, G_SOUND, G_SUBS, G_START, G_CLEAR, NICON };
-#define IS_SYMBOL(k) (((k) >= G_SHAPE && (k) <= G_SUBS) || (k) == G_CLEAR)
+enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_UD, G_LR, G_SHAPE, G_WIDTH, G_HEIGHT, G_SOUND, G_SUBS, G_START, G_CLEAR, G_VOICE, NICON };
+#define IS_SYMBOL(k) (((k) >= G_SHAPE && (k) <= G_SUBS) || (k) >= G_CLEAR)
 typedef struct { int size, w, h; unsigned char *body, *mark; } Icon;      /* two layers, each with its colour; symbols have no body */
 static Icon icons[NICON][4];
 /* like the real buttons, these are dark in every theme */
@@ -260,6 +260,10 @@ static float symbol(int k, float x, float y, float s)
         a = a < b ? a : b;
     } else if (k == G_CLEAR) {              /* a circle, half of it filled */
         r = sqrtf(x * x + y * y) - s * .25f; a = r > x ? r : x; b = fabsf(r) - lw; a = a < b ? a : b;
+    } else if (k == G_VOICE) {              /* a speech bubble */
+        a = fabsf(rbox(x, y + s * .06f, s * .3f, s * .19f, s * .08f)) - lw;
+        b = seg(x, y, -.12f * s, .13f * s, -.16f * s, .27f * s); a = a < b - lw ? a : b - lw;
+        b = seg(x, y, .02f * s, .13f * s, -.16f * s, .27f * s); a = a < b - lw ? a : b - lw;
     } else if (k == G_SUBS) {
         a = seg(x, y, -.4f * s, .06f * s, -.1f * s, .06f * s); b = seg(x, y, .1f * s, .06f * s, .4f * s, .06f * s); a = a < b ? a : b;
         b = seg(x, y, -.28f * s, .22f * s, .28f * s, .22f * s); a = (a < b ? a : b) - lw * 1.2f;

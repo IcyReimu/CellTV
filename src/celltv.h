@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.8.0"
+#define APP_VERSION "0.8.5"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -192,6 +192,8 @@ typedef struct {
 } PlayerInfo;                  /* refused: the server said no; 2 = because the pass in the address has run out. passing: another try may well help */
 typedef struct { char lang[16], title[64]; int forced; } SubTrack;
 #define SUBS_MAX 32                /* languages of one file */
+typedef struct { char lang[16], title[64], form[32]; int other; } SoundTrack;       /* other: a commentary, or a description of the picture */
+#define SOUNDS_MAX 16
 int   player_init(void);
 void  player_play(const char *spec, int live, int64_t start_us);
 void  player_stop(void);
@@ -206,6 +208,11 @@ void  player_delay(int ms);        /* how much later the sound comes; less than 
 int   player_subs(SubTrack *t, int *chosen, int *pictures);
 void  player_subs_choose(int i);   /* -1: off */
 void  player_subs_language(const char *code);         /* for the files from now on; "": off, "und": any */
+/* The versions of the sound. A choice stays for as long as this plays; the language is for what is played from now on
+ * as well, "" if none is preferred. t may be NULL. */
+int   player_sounds(SoundTrack *t, int *chosen);
+void  player_sounds_choose(int i);
+void  player_sounds_language(const char *code);
 int   player_subs_text(const char **text);            /* what to show now; returns 1 if it has changed */
 
 /* ---- subs.c: the lines of the subtitles ---- */
@@ -294,6 +301,7 @@ void  ui_spinner(int cx, int cy, int r, uint32_t c, float phase);
 #define I_SUBS   "\xEE\x80\x8F"
 #define I_START  "\xEE\x80\x90"
 #define I_CLEAR  "\xEE\x80\x91"
+#define I_VOICE  "\xEE\x80\x92"
 /* the colours, which depend on the theme and the accent */
 enum { P_BG, P_SURFACE, P_PANEL, P_LINE, P_TEXT, P_DIM, P_ACCENT, P_ACCDIM, P_ACCTEXT, P_ERROR, NPAL };
 extern uint32_t ui_pal[NPAL];

@@ -17,6 +17,13 @@ $F -f lavfi -i "gradients=s=1280x720:r=25:x0=0:y0=0:x1=1280:y1=720:c0=0x0b1c3d:c
 # picture and sound as streams of their own, in pieces of MP4, as the big broadcasters send them
 mkdir -p cmaf; $F -i live.ts -map 0:v -c copy -f hls -hls_time 4 -hls_list_size 0 -hls_segment_type fmp4 -hls_fmp4_init_filename v.mp4 -hls_segment_filename 'cmaf/v%d.m4s' cmaf/v.m3u8
 $F -i live.ts -map 0:a -c copy -bsf:a aac_adtstoasc -f hls -hls_time 4 -hls_list_size 0 -hls_segment_type fmp4 -hls_fmp4_init_filename a.mp4 -hls_segment_filename 'cmaf/a%d.m4s' cmaf/a.m3u8
+# several versions of the sound: in a film, in a channel, and in lists of their own
+S="$(sound 440) $(sound 880) $(sound 220)"
+$F -i demo.ts $S -t 25 -map 0:v -map 1 -map 2 -map 3 -c:v copy -c:a:0 aac -ac:a:0 2 -c:a:1 ac3 -ac:a:1 6 -c:a:2 aac -ac:a:2 1 -metadata:s:a:0 language=eng -metadata:s:a:1 language=ger \
+  -metadata:s:a:2 language=eng -metadata:s:a:2 title="Director's commentary" -disposition:a:2 comment sounds.mkv
+$F -stream_loop 3 -i demo.ts $S -t 100 -map 0:v -map 1 -map 2 -c:v copy -c:a:0 aac -ac:a:0 2 -c:a:1 mp2 -ac:a:1 2 -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra sounds.ts
+$F $(sound 880) -t 60 -c:a aac -ac 2 -f hls -hls_time 4 -hls_list_size 0 -hls_segment_type fmp4 -hls_fmp4_init_filename b.mp4 -hls_segment_filename 'cmaf/b%d.m4s' cmaf/b.m3u8
+printf '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",LANGUAGE="en",NAME="English",DEFAULT=YES,URI="a.m3u8"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",LANGUAGE="fr",NAME="French",URI="b.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,AUDIO="a"\nv.m3u8\n' > cmaf/two.m3u8
 # the same as DASH, written by FFmpeg
 mkdir -p dash/film; $F -i film.mp4 -c:v copy -c:a aac -ac 2 -f dash -seg_duration 4 dash/film/film.mpd
 $F -i live.ts -c copy -f hls -hls_time 4 -hls_list_size 0 -hls_segment_filename 'hls/v%d.ts' hls/v.m3u8

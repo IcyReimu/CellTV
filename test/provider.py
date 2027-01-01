@@ -111,7 +111,8 @@ if MANY:
                 'director': '', 'genre': 'Drama / Comedy', 'releaseDate': '2019-01-01', 'last_modified': '1612345678',
                 'rating': '7', 'category_id': str(800 + i % 20)} for i in range(2, 15002)]
 EPISODES = {'1': [{'id': '901', 'episode_num': 1, 'title': 'Pilot {odd} "title"', 'container_extension': 'mp4', 'season': 1}],
-            '2': [{'id': '902', 'episode_num': 1, 'title': 'Return', 'container_extension': 'mp4', 'season': 2}]}
+            '2': [{'id': '902', 'episode_num': 1, 'title': 'Return', 'container_extension': 'mkv', 'season': 2},
+                  {'id': '903', 'episode_num': 2, 'title': 'Two languages and a commentary', 'container_extension': 'mkv', 'season': 2}]}
 b64 = lambda t: base64.b64encode(t.encode()).decode()
 API = {
     None: {'user_info': {'auth': 1, 'status': 'Active', 'exp_date': '1830000000'}, 'server_info': {}},
@@ -312,7 +313,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(b, 'video/mp4') if b else self.empty(404)
             elif p.startswith('/logo/'): return self.send(logo(int(p[6:].split('.')[0]), 200))
             elif p.startswith('/cdn/') and self.server.server_port == 8443: return self.cdn(p[5:])
-            elif p == '/real/live.ts': return self.live('live.ts')
+            elif p in ('/real/live.ts', '/real/sounds.ts'): return self.live(p[6:])
+            elif p.endswith('/902.mkv') or p.endswith('/903.mkv'): return self.file(D + 'sounds.mkv')
             elif p.startswith(('/movie/', '/series/')): return self.file(D + 'film.mp4')
             elif '..' not in p and os.path.isfile(D + p[1:]): return self.file(D + p[1:])
             self.empty(404)
